@@ -101,6 +101,54 @@ class TestNormalizeConfig(unittest.TestCase):
                     ws.DEFAULT_CONFIG["language"],
                 )
 
+    def test_idle_auto_config_validation(self):
+        cfg = ws.normalize_config({"idle_auto_enabled": "no", "idle_auto_seconds": 45})
+        self.assertFalse(cfg["idle_auto_enabled"])
+        self.assertEqual(cfg["idle_auto_seconds"], 45)
+        # 超出范围时夹紧到边界
+        self.assertEqual(
+            ws.normalize_config({"idle_auto_seconds": 1})["idle_auto_seconds"], 10
+        )
+        self.assertEqual(
+            ws.normalize_config({"idle_auto_seconds": 99999})["idle_auto_seconds"], 3600
+        )
+        # 非法值回退默认
+        self.assertEqual(
+            ws.normalize_config({"idle_auto_seconds": "abc"})["idle_auto_seconds"],
+            ws.DEFAULT_CONFIG["idle_auto_seconds"],
+        )
+
+
+class TestAutoIdleDecision(unittest.TestCase):
+    """空闲自动启停的决策逻辑：纯函数，覆盖各分支。"""
+
+    def test_disabled_never_acts(self):
+        for idle in (0, 999):
+            self.assertIsNone(ws.auto_idle_decision(False, idle, 300, False, False))
+
+    def test_unknown_idle_never_acts(self):
+        # get_idle_seconds() 返回 -1 表示无法获取
+        self.assertIsNone(ws.auto_idle_decision(True, -1, 300, False, False))
+
+    def test_idle_threshold_starts_when_stopped(self):
+        self.assertEqual(ws.auto_idle_decision(True, 300, 300, False, False), "start")
+        self.assertEqual(ws.auto_idle_decision(True, 1200, 300, False, False), "start")
+
+    def test_no_action_when_already_running(self):
+        self.assertIsNone(ws.auto_idle_decision(True, 600, 300, True, True))
+        self.assertIsNone(ws.auto_idle_decision(True, 600, 300, True, False))
+
+    def test_activity_stops_only_auto_started_session(self):
+        # 空闲时间低于阈值 = 用户正在操作
+        self.assertEqual(ws.auto_idle_decision(True, 5, 300, True, True), "stop")
+        # 手动启动的会话不会被自动停止
+        self.assertIsNone(ws.auto_idle_decision(True, 5, 300, True, False))
+
+    def test_invalid_threshold_never_acts(self):
+        for threshold in (0, -5, "bad", None):
+            with self.subTest(threshold=threshold):
+                self.assertIsNone(ws.auto_idle_decision(True, 999, threshold, False, False))
+
 
 class TestLocalization(unittest.TestCase):
     def test_both_languages_have_same_keys(self):
@@ -130,6 +178,16 @@ class TestLocalization(unittest.TestCase):
     def test_tr_falls_back_to_chinese(self):
         self.assertEqual(ws.tr("menu_start", "fr"), "开始切换")  # 未知语言回退中文
         self.assertEqual(ws.tr("missing_key", "en"), "missing_key")  # 缺键回退键名
+
+    def test_auto_idle_labels_follow_language(self):
+        for key, zh_text, en_text in (
+            ("group_auto_idle", "空闲自动启停", "Idle Auto Start/Stop"),
+            ("label_auto_idle_enabled", "用户离开后自动开始切换", "Auto-start switching when away"),
+            ("label_auto_idle_seconds", "空闲时长（秒）", "Idle time (sec)"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(ws.tr(key, "zh"), zh_text)
+                self.assertEqual(ws.tr(key, "en"), en_text)
 
     def test_tray_label_follows_language(self):
         """托盘提示文案必须随语言切换，不能硬编码中文。"""

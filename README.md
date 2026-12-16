@@ -11,6 +11,7 @@ A lightweight Windows utility that randomly switches between open application wi
 - **Random window switching** — switches between visible application windows at random intervals
 - **Burst mode** — occasionally performs 2–3 rapid switches to mimic real user behavior
 - **Idle detection** — skips switching if mouse or keyboard activity is detected recently
+- **Idle auto start/stop** — stays in the tray; auto-starts switching after a configurable idle period and auto-stops when you return (on by default, 300s threshold)
 - **Daily auto-stop** — automatically stops switching at a configurable time (default: 6:00 PM)
 - **System tray icon** — green when active, gray when stopped
 - **Single instance** — prevents multiple copies from running simultaneously
@@ -61,11 +62,19 @@ Tests import the real source module and cover config normalization, time parsing
 |---|---|
 | Start / Stop Switching | Start or pause periodic switching (unavailable item is grayed out) |
 | Switch Now | Perform one immediate switch |
-| Settings... | Open a single settings window for intervals, burst, idle detection, auto-stop, input simulation and interface language |
+| Settings... | Open a single settings window for intervals, burst, idle detection, auto-stop, input simulation, interface language and idle auto start/stop |
+| Idle auto-start: ON / OFF | Toggle idle auto start/stop (auto-start when idle, auto-stop on activity) |
 | Language: English (switch to 中文) | Toggle between English and Chinese UI; menus, settings and tips update immediately |
 | Exit | Quit the application |
 
 The bottom of the menu shows the current status (running / stopped). The Settings window also has an "Interface language" option with the same effect. Language only affects displayed text, not switching behavior.
+
+### Idle Auto Start/Stop
+When enabled (default), the app stays in the tray and checks keyboard/mouse idle time every 2 seconds:
+- **Idle reaches the threshold** (default 300s) → switching starts automatically; the tray icon turns green with a notification.
+- **Activity detected** (idle below threshold) → switching stops automatically; the icon turns gray with a notification.
+- Only sessions started by idle auto-start are auto-stopped; if you **manually** start switching from the menu, returning to the PC will not stop it — use Stop manually.
+- `idle_threshold` and `idle_auto_seconds` are separate mechanisms: the former skips individual switches while running when you are active; the latter decides when to auto-start/stop the whole switching session.
 
 ### Icon Colors
 - 🟢 **Green** — switching is active
@@ -81,7 +90,9 @@ Settings are stored in `switcher_config.json` in the same directory as the scrip
 | `max_interval` | 300 | 10–3600 | Maximum seconds between switches |
 | `burst_enabled` | true | true/false | Enable rapid consecutive switches |
 | `burst_chance` | 0.15 | 0–1 | Probability of burst mode per cycle |
-| `idle_threshold` | 60 | 0–600 | Skip switch if user active within N seconds (0=off) |
+| `idle_threshold` | 60 | 0–600 | While running: skip switch if user active within N seconds (0=off) |
+| `idle_auto_enabled` | true | true/false | Enable idle-based auto start/stop (while app stays in tray) |
+| `idle_auto_seconds` | 300 | 10–3600 | Keyboard/mouse idle seconds before auto-starting switching |
 | `auto_stop_time` | "18:00" | "HH:MM" or "" | Daily auto-stop time (empty=off) |
 | `input_sim_enabled` | true | true/false | Simulate PageDown/Down after switching |
 | `input_sim_chance` | 0.5 | 0–1 | Probability of simulating input per switch |
@@ -95,6 +106,8 @@ Settings are stored in `switcher_config.json` in the same directory as the scrip
   "burst_enabled": true,
   "burst_chance": 0.15,
   "idle_threshold": 60,
+  "idle_auto_enabled": true,
+  "idle_auto_seconds": 300,
   "auto_stop_time": "18:00",
   "input_sim_enabled": true,
   "input_sim_chance": 0.5,

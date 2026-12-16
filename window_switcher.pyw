@@ -102,6 +102,8 @@ DEFAULT_CONFIG = {
     "input_sim_enabled": True,
     "input_sim_chance": 0.5,
     "language": "zh",           # 界面语言：zh=中文，en=English
+    "idle_auto_enabled": True,      # 空闲自动启停总开关
+    "idle_auto_seconds": 300,       # 键鼠空闲多少秒后自动开始（10–3600）
 }
 
 SUPPORTED_LANGUAGES = ("zh", "en")
@@ -121,6 +123,14 @@ STRINGS = {
         "menu_status_stopped": "状态：已停止",
         "menu_exit": "退出",
         "menu_language": "语言：中文（切换到 English）",
+        "menu_auto_idle_on": "空闲自动启停：已开启（空闲自动开始）",
+        "menu_auto_idle_off": "空闲自动启停：已关闭",
+        "group_auto_idle": "空闲自动启停",
+        "label_auto_idle_enabled": "用户离开后自动开始切换",
+        "label_auto_idle_seconds": "空闲时长（秒）",
+        "label_auto_idle_hint": "键鼠空闲达到该时长自动开始，检测到操作自动停止",
+        "balloon_idle_auto_started": "检测到空闲，窗口切换已自动开始",
+        "balloon_idle_auto_stopped": "检测到操作，窗口切换已自动停止",
         "balloon_auto_stop": "已到 %(time)s，切换自动停止",
         "balloon_started": "窗口切换已启动",
         "balloon_stopped": "窗口切换已停止",
@@ -161,6 +171,14 @@ STRINGS = {
         "menu_status_stopped": "Status: Stopped",
         "menu_exit": "Exit",
         "menu_language": "Language: English (switch to 中文)",
+        "menu_auto_idle_on": "Idle auto-start: ON (starts when idle)",
+        "menu_auto_idle_off": "Idle auto-start: OFF",
+        "group_auto_idle": "Idle Auto Start/Stop",
+        "label_auto_idle_enabled": "Auto-start switching when away",
+        "label_auto_idle_seconds": "Idle time (sec)",
+        "label_auto_idle_hint": "Auto-start after this much idle time; auto-stop on activity",
+        "balloon_idle_auto_started": "Idle detected — switching started automatically",
+        "balloon_idle_auto_stopped": "Activity detected — switching stopped automatically",
         "balloon_auto_stop": "Auto-stopped at %(time)s",
         "balloon_started": "Window switching started",
         "balloon_stopped": "Window switching stopped",
@@ -297,7 +315,39 @@ def normalize_config(data):
     if language not in SUPPORTED_LANGUAGES:
         language = DEFAULT_CONFIG["language"]
     result["language"] = language
+
+    result["idle_auto_enabled"] = _as_bool(
+        data.get("idle_auto_enabled"), DEFAULT_CONFIG["idle_auto_enabled"]
+    )
+    result["idle_auto_seconds"] = _as_int(
+        data.get("idle_auto_seconds"), DEFAULT_CONFIG["idle_auto_seconds"], 10, 3600
+    )
     return result
+
+
+def auto_idle_decision(enabled, idle_sec, threshold, running, auto_started):
+    """根据键鼠空闲情况给出自动启停动作。
+
+    返回 'start' / 'stop' / None。规则：
+      - 功能关闭、空闲时间未知（<0）、或阈值非法时不动作；
+      - 空闲达标且未运行 -> start；
+      - 用户有操作且当前运行是由空闲自动触发的 -> stop；
+      - 用户手动启动的运行不会被自动停止。
+    """
+    if not enabled or idle_sec < 0:
+        return None
+    try:
+        threshold = int(threshold)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if threshold <= 0:
+        return None
+    if idle_sec >= threshold:
+        return "start" if not running else None
+    # 用户正在操作：仅停止由空闲自动启动的会话
+    if running and auto_started:
+        return "stop"
+    return None
 
 
 # =============================================================================
@@ -850,6 +900,14 @@ class Config:
     def language(self):
         return self.data["language"]
 
+    @property
+    def idle_auto_enabled(self):
+        return self.data["idle_auto_enabled"]
+
+    @property
+    def idle_auto_seconds(self):
+        return self.data["idle_auto_seconds"]
+
 
 # =============================================================================
 # 切换引擎
@@ -1035,6 +1093,7 @@ class TrayApp:
     CMD_SWITCH_NOW = 1004
     CMD_EXIT = 1005
     CMD_LANGUAGE = 1006
+    CMD_AUTO_IDLE = 1007
 
     def __init__(self):
         self._tk, self._messagebox, self._ttk = _load_tk()
@@ -1043,6 +1102,7 @@ class TrayApp:
         self._lang = self.config.language
 
         def _on_auto_stop():
+            self._idle_auto_started = False
             self._update_tray()
             self._show_balloon(
                 self._t("app_name"),
@@ -1050,6 +1110,11 @@ class TrayApp:
             )
         self.engine.set_stop_callback(lambda: self._root.after(0, _on_auto_stop))
         self._running = True
+
+        # 空闲自动启停状态（仅由空闲逻辑自动启动的会话才会被自动停止）
+        self._idle_auto_started = False
+        self._idle_monitor_stop = threading.Event()
+        self._idle_monitor_thread = None
 
         # 创建图标文件
         self._ico_green = _create_temp_ico((76, 175, 80))
@@ -1092,6 +1157,57 @@ class TrayApp:
             self._root.after(120, self._on_settings)
         log.info("Interface language switched to %s", lang)
 
+    def _idle_monitor_loop(self):
+        """常驻监控：键鼠空闲达标自动开始，用户恢复操作自动停止。"""
+        while not self._idle_monitor_stop.wait(2.0):
+            try:
+                if not self.config.idle_auto_enabled:
+                    continue
+                idle_sec = WindowManager.get_idle_seconds()
+                action = auto_idle_decision(
+                    self.config.idle_auto_enabled,
+                    idle_sec,
+                    self.config.idle_auto_seconds,
+                    self.engine.running,
+                    self._idle_auto_started,
+                )
+                if action == "start":
+                    # 回到主线程执行，避免跨线程操作 tkinter/引擎状态
+                    self._root.after(0, self._apply_idle_auto_start)
+                elif action == "stop":
+                    self._root.after(0, self._apply_idle_auto_stop)
+            except Exception:
+                log.exception("Idle monitor error")
+
+    def _apply_idle_auto_start(self):
+        """空闲达标：自动开始切换并刷新托盘。"""
+        if self.engine.running:
+            return
+        self._idle_auto_started = True
+        self.engine.start()
+        self._update_tray()
+        self._show_balloon(self._t("app_name"), self._t("balloon_idle_auto_started"))
+        log.info("Idle auto-start triggered (idle>=%ds)", self.config.idle_auto_seconds)
+
+    def _apply_idle_auto_stop(self):
+        """用户恢复操作：自动停止由空闲触发的切换。"""
+        if not self.engine.running or not self._idle_auto_started:
+            return
+        self.engine.stop()
+        self._idle_auto_started = False
+        self._update_tray()
+        self._show_balloon(self._t("app_name"), self._t("balloon_idle_auto_stopped"))
+        log.info("Idle auto-stop triggered (user active)")
+
+    def set_idle_auto_enabled(self, enabled):
+        """手动开关自动启停；关闭时若为空闲触发的运行则一并停止。"""
+        enabled = _as_bool(enabled, False)
+        self.config.data["idle_auto_enabled"] = enabled
+        self.config.save()
+        if not enabled and self._idle_auto_started and self.engine.running:
+            self._apply_idle_auto_stop()
+        log.info("Idle auto-start %s", "enabled" if enabled else "disabled")
+
     def run(self):
         """启动托盘应用（阻塞主线程）。"""
         # 获取 HWND
@@ -1111,6 +1227,12 @@ class TrayApp:
 
         # 添加托盘图标
         self._add_tray_icon(active=False)
+
+        # 启动空闲自动启停监控（常驻，随进程存活）
+        self._idle_monitor_thread = threading.Thread(
+            target=self._idle_monitor_loop, daemon=True, name="idle-monitor"
+        )
+        self._idle_monitor_thread.start()
 
         # 启动消息循环
         try:
@@ -1234,6 +1356,8 @@ class TrayApp:
 
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, self.CMD_SETTINGS, self._t("menu_settings"))
+        auto_idle_key = "menu_auto_idle_on" if self.config.idle_auto_enabled else "menu_auto_idle_off"
+        user32.AppendMenuW(menu, MF_STRING, self.CMD_AUTO_IDLE, self._t(auto_idle_key))
         user32.AppendMenuW(menu, MF_STRING, self.CMD_LANGUAGE, self._t("menu_language"))
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
 
@@ -1284,6 +1408,8 @@ class TrayApp:
         elif cmd == self.CMD_LANGUAGE:
             # 在 zh / en 之间切换
             self._set_language("en" if self._lang == "zh" else "zh")
+        elif cmd == self.CMD_AUTO_IDLE:
+            self.set_idle_auto_enabled(not self.config.idle_auto_enabled)
         elif cmd == self.CMD_EXIT:
             self._root.after(100, self._on_exit)
 
@@ -1297,14 +1423,16 @@ class TrayApp:
         self.engine.switch_now()
 
     def _on_start(self):
-        """开始切换。"""
+        """开始切换（手动；空闲自动启停不会自动停止手动会话）。"""
+        self._idle_auto_started = False
         self.engine.start()
         self._update_tray()
         self._show_balloon(self._t("app_name"), self._t("balloon_started"))
 
     def _on_stop(self):
-        """停止切换。"""
+        """停止切换（手动）。"""
         self.engine.stop()
+        self._idle_auto_started = False
         self._update_tray()
         self._show_balloon(self._t("app_name"), self._t("balloon_stopped"))
 
@@ -1336,7 +1464,7 @@ class TrayApp:
         except Exception:
             pass
 
-        width, height = 470, 430
+        width, height = 470, 545
         screen_w = dialog.winfo_screenwidth()
         screen_h = dialog.winfo_screenheight()
         dialog.geometry("%dx%d+%d+%d" % (
@@ -1361,6 +1489,8 @@ class TrayApp:
         v_sim = tk.BooleanVar(value=cfg.input_sim_enabled)
         v_sim_pct = tk.IntVar(value=round(cfg.input_sim_chance * 100))
         v_lang = tk.StringVar(value=self._lang)
+        v_auto_idle = tk.BooleanVar(value=cfg.idle_auto_enabled)
+        v_auto_idle_sec = tk.IntVar(value=cfg.idle_auto_seconds)
         burst_label = tk.StringVar(value="%d%%" % v_burst_pct.get())
         sim_label = tk.StringVar(value="%d%%" % v_sim_pct.get())
 
@@ -1433,6 +1563,20 @@ class TrayApp:
             lang_row, text=self._t("lang_en"), variable=v_lang, value="en"
         ).pack(side="left")
 
+        frame_auto = ttk.LabelFrame(host, text=self._t("group_auto_idle"), padding=10)
+        frame_auto.pack(fill="x", pady=(0, 10))
+        ttk.Checkbutton(
+            frame_auto, text=self._t("label_auto_idle_enabled"), variable=v_auto_idle
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(2, 4))
+        ttk.Label(frame_auto, text=self._t("label_auto_idle_seconds")).grid(
+            row=1, column=0, sticky="w", pady=4)
+        ttk.Spinbox(frame_auto, from_=10, to=3600, textvariable=v_auto_idle_sec, width=8).grid(
+            row=1, column=1, sticky="w", pady=4)
+        ttk.Label(frame_auto, text=self._t("label_seconds")).grid(
+            row=1, column=2, sticky="w", pady=4)
+        ttk.Label(frame_auto, text=self._t("label_auto_idle_hint")).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(2, 2))
+
         def restore_defaults():
             defaults = DEFAULT_CONFIG
             v_min.set(defaults["min_interval"])
@@ -1444,6 +1588,8 @@ class TrayApp:
             v_sim.set(defaults["input_sim_enabled"])
             v_sim_pct.set(round(defaults["input_sim_chance"] * 100))
             v_lang.set(defaults["language"])
+            v_auto_idle.set(defaults["idle_auto_enabled"])
+            v_auto_idle_sec.set(defaults["idle_auto_seconds"])
             burst_label.set("%d%%" % v_burst_pct.get())
             sim_label.set("%d%%" % v_sim_pct.get())
 
@@ -1468,9 +1614,14 @@ class TrayApp:
                 "input_sim_enabled": v_sim.get(),
                 "input_sim_chance": v_sim_pct.get() / 100.0,
                 "language": new_lang,
+                "idle_auto_enabled": v_auto_idle.get(),
+                "idle_auto_seconds": v_auto_idle_sec.get(),
             })
             self.config.save()
             dialog.destroy()
+            # 关闭自动启停时，若当前为空闲触发的运行则立即停止
+            if not self.config.idle_auto_enabled and self._idle_auto_started:
+                self._apply_idle_auto_stop()
             # 语言变化后即时刷新（此时设置窗口已销毁，不会重建）
             if new_lang != self._lang:
                 self._set_language(new_lang)
@@ -1495,7 +1646,10 @@ class TrayApp:
         self._root.destroy()
 
     def _cleanup(self):
-        """清理资源 — 移除托盘图标。"""
+        """清理资源 — 停止监控线程并移除托盘图标。"""
+        self._idle_monitor_stop.set()
+        if self.engine.running:
+            self.engine.stop()
         if self._tray_added and self._hwnd:
             try:
                 shell32.Shell_NotifyIconW(NIM_DELETE, byref(self._nid))
