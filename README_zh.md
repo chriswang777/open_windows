@@ -1,5 +1,7 @@
 # Window Switcher — 窗口随机切换器
 
+[English](README.md) | [简体中文](README_zh.md)
+
 轻量级 Windows 工具，定时随机切换打开的软件窗口，模拟 Alt+Tab 效果。人离开电脑时让屏幕看起来像有人在操作。
 
 > 🟢 **纯 Python 标准库实现，零外部依赖，无需 pip 安装。**

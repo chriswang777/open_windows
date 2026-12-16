@@ -1,5 +1,7 @@
 # Window Switcher
 
+[English](README.md) | [简体中文](README_zh.md)
+
 A lightweight Windows utility that randomly switches between open application windows at configurable intervals, simulating Alt+Tab behavior. Keeps your screen looking active when you're away from the keyboard.
 
 > 🟢 **Pure Python standard library — zero dependencies, no pip install required.**
