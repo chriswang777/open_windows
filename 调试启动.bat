@@ -19,7 +19,19 @@ if errorlevel 1 (
     exit /b 1
 )
 
-for /f "delims=" %%i in ('where python 2^>nul') do set "PY=%%i"
+set "PY="
+for /f "delims=" %%i in ('where python 2^>nul') do (
+    "%%i" -c "import tkinter" >nul 2>&1
+    if not errorlevel 1 (
+        set "PY=%%i"
+        goto :found
+    )
+)
+echo [ERROR] No Python with tkinter found in PATH
+pause
+exit /b 1
+
+:found
 echo [OK] Python: %PY%
 echo.
 

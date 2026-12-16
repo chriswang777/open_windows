@@ -1,248 +1,272 @@
 #!/usr/bin/env python3
-"""窗口切换器单元测试 — 纯标准库，不依赖 tkinter。"""
+"""窗口切换器单元测试（Windows）。
 
-import unittest
-import json
-import os
+直接导入真实的 window_switcher.pyw（通过 SourceFileLoader），
+而不是复制函数，避免测试与实现漂移。
+"""
+
+import ctypes
+import importlib.util
+import shutil
+import struct
 import sys
 import tempfile
-import struct
+import threading
+import unittest
+from contextlib import ExitStack
+from datetime import datetime
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from unittest.mock import patch
+
+MODULE_PATH = Path(__file__).with_name("window_switcher.pyw")
+_spec = importlib.util.spec_from_loader(
+    "window_switcher", SourceFileLoader("window_switcher", str(MODULE_PATH))
+)
+ws = importlib.util.module_from_spec(_spec)
+sys.modules["window_switcher"] = ws
+_spec.loader.exec_module(ws)
 
 
-# =============================================================================
-# 从主模块复制的纯函数（避免 import 触发 tkinter 依赖）
-# =============================================================================
+class TestParseHHMM(unittest.TestCase):
+    def test_valid_times(self):
+        cases = [
+            ("18:00", (18, 0)),
+            ("09:30", (9, 30)),
+            ("00:00", (0, 0)),
+            ("23:59", (23, 59)),
+            (" 7:05 ", (7, 5)),
+        ]
+        for text, expected in cases:
+            with self.subTest(text=text):
+                self.assertEqual(ws.parse_hhmm(text), expected)
 
-def _generate_ico_bytes(size=32, r=76, g=175, b=80):
-    """生成 .ico 字节数据。来源: window_switcher.pyw"""
-    bih = struct.pack(
-        "<IiiHHIIiiII",
-        40, size, size * 2, 1, 32, 0, 0, 0, 0, 0, 0,
-    )
-    pixels = bytearray()
-    center = (size - 1) / 2.0
-    radius = size / 2.0 - 1.5
-    for y in range(size - 1, -1, -1):
-        for x in range(size):
-            dx = x - center
-            dy = y - center
-            dist = (dx * dx + dy * dy) ** 0.5
-            if dist <= radius:
-                pixels.extend([b, g, r, 255])
-            else:
-                pixels.extend([0, 0, 0, 0])
-    and_row_bytes = (size + 7) // 8
-    and_row_padded = (and_row_bytes + 3) // 4 * 4
-    and_mask = bytearray(and_row_padded * size)
-    image_data = bih + bytes(pixels) + bytes(and_mask)
-    data_offset = 6 + 16
-    entry = struct.pack(
-        "<BBBBHHII",
-        size if size < 256 else 0,
-        size if size < 256 else 0,
-        0, 0, 1, 32,
-        len(image_data),
-        data_offset,
-    )
-    header = struct.pack("<HHH", 0, 1, 1)
-    return header + entry + image_data
+    def test_invalid_times(self):
+        for text in ("", "   ", "abc", "25:00", "18:60", "18:00:00", "18", ":", None, 123):
+            with self.subTest(text=text):
+                self.assertIsNone(ws.parse_hhmm(text))
 
 
-class SimpleConfig:
-    """Config 的纯逻辑复制（无文件 I/O 副作用）。"""
+class TestNormalizeConfig(unittest.TestCase):
+    def test_defaults_when_empty(self):
+        self.assertEqual(ws.normalize_config({}), ws.DEFAULT_CONFIG)
 
-    DEFAULT = {
-        "min_interval": 120,
-        "max_interval": 300,
-        "burst_enabled": True,
-        "burst_chance": 0.15,
-        "idle_threshold": 60,
-        "auto_stop_time": "18:00",
-    }
+    def test_partial_update_keeps_defaults(self):
+        result = ws.normalize_config({"min_interval": 45})
+        self.assertEqual(result["min_interval"], 45)
+        self.assertEqual(result["max_interval"], 300)
 
-    def __init__(self, path=None):
-        self.path = Path(path) if path else None
-        self.data = dict(self.DEFAULT)
-        if self.path and self.path.exists():
-            self._load()
+    def test_clamps_and_type_coercion(self):
+        result = ws.normalize_config({
+            "min_interval": "5",           # 低于下限 -> 10
+            "max_interval": 99999,         # 高于上限 -> 3600
+            "burst_chance": 2.5,           # 高于上限 -> 1.0
+            "idle_threshold": -10,         # 低于下限 -> 0
+            "input_sim_chance": "bad",     # 非法 -> 默认值
+            "input_sim_enabled": "no",     # 字符串假值 -> False
+        })
+        self.assertEqual(result["min_interval"], 10)
+        self.assertEqual(result["max_interval"], 3600)
+        self.assertEqual(result["burst_chance"], 1.0)
+        self.assertEqual(result["idle_threshold"], 0)
+        self.assertEqual(result["input_sim_chance"], ws.DEFAULT_CONFIG["input_sim_chance"])
+        self.assertFalse(result["input_sim_enabled"])
 
-    def _load(self):
-        try:
-            with open(self.path, "r", encoding="utf-8") as f:
-                loaded = json.load(f)
-            for key in self.DEFAULT:
-                if key in loaded:
-                    self.data[key] = loaded[key]
-        except (json.JSONDecodeError, IOError):
-            pass
+    def test_max_interval_not_below_min(self):
+        result = ws.normalize_config({"min_interval": 200, "max_interval": 50})
+        self.assertEqual(result["max_interval"], 200)
 
-    def save(self):
-        if self.path:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump(self.data, f, ensure_ascii=False, indent=2)
+    def test_extra_keys_are_dropped(self):
+        result = ws.normalize_config({"unknown": 1, "min_interval": 50})
+        self.assertNotIn("unknown", result)
+        self.assertEqual(result["min_interval"], 50)
+
+    def test_auto_stop_validation(self):
+        self.assertEqual(
+            ws.normalize_config({"auto_stop_time": " 17:30 "})["auto_stop_time"], "17:30"
+        )
+        self.assertEqual(ws.normalize_config({"auto_stop_time": ""})["auto_stop_time"], "")
+        self.assertEqual(
+            ws.normalize_config({"auto_stop_time": "25:00"})["auto_stop_time"],
+            ws.DEFAULT_CONFIG["auto_stop_time"],
+        )
 
 
-# =============================================================================
-# 测试用例
-# =============================================================================
-
-class TestConfig(unittest.TestCase):
-    """配置读写测试。"""
-
+class TestConfigPersistence(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.mkdtemp()
-        self.cfg_path = Path(self.tmpdir) / "test_config.json"
+        self.tmpdir = tempfile.mkdtemp(prefix="switcher_test_")
+        self.path = Path(self.tmpdir) / "config.json"
 
     def tearDown(self):
-        if self.cfg_path.exists():
-            self.cfg_path.unlink()
-        os.rmdir(self.tmpdir)
-
-    def test_defaults(self):
-        cfg = SimpleConfig()
-        self.assertEqual(cfg.data["min_interval"], 120)
-        self.assertEqual(cfg.data["max_interval"], 300)
-        self.assertTrue(cfg.data["burst_enabled"])
-        self.assertEqual(cfg.data["burst_chance"], 0.15)
-
-    def test_new_field_defaults(self):
-        cfg = SimpleConfig()
-        self.assertEqual(cfg.data["idle_threshold"], 60)
-        self.assertEqual(cfg.data["auto_stop_time"], "18:00")
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def test_save_and_load_roundtrip(self):
-        cfg = SimpleConfig(self.cfg_path)
-        cfg.data["min_interval"] = 45
-        cfg.data["auto_stop_time"] = "17:30"
+        cfg = ws.Config(self.path)
+        cfg.data = ws.normalize_config({
+            "min_interval": 45,
+            "max_interval": 90,
+            "auto_stop_time": "17:30",
+            "input_sim_enabled": False,
+        })
         cfg.save()
 
-        cfg2 = SimpleConfig(self.cfg_path)
-        self.assertEqual(cfg2.data["min_interval"], 45)
-        self.assertEqual(cfg2.data["auto_stop_time"], "17:30")
-
-    def test_partial_update(self):
-        """写入部分字段，其余保持默认。"""
-        self.cfg_path.write_text(
-            '{"min_interval": 999}', encoding="utf-8"
-        )
-        cfg = SimpleConfig(self.cfg_path)
-        self.assertEqual(cfg.data["min_interval"], 999)
-        self.assertEqual(cfg.data["max_interval"], 300)  # 未写入，保持默认
-
-    def test_corrupted_json_fallback(self):
-        self.cfg_path.write_text("{{{broken", encoding="utf-8")
-        cfg = SimpleConfig(self.cfg_path)
-        self.assertEqual(cfg.data["min_interval"], 120)
+        loaded = ws.Config(self.path)
+        self.assertEqual(loaded.min_interval, 45)
+        self.assertEqual(loaded.max_interval, 90)
+        self.assertEqual(loaded.auto_stop_time, "17:30")
+        self.assertFalse(loaded.input_sim_enabled)
 
     def test_missing_file_uses_defaults(self):
-        cfg = SimpleConfig(self.cfg_path)
-        self.assertFalse(self.cfg_path.exists())
-        self.assertEqual(cfg.data["min_interval"], 120)
+        cfg = ws.Config(self.path)
+        self.assertEqual(cfg.data, ws.DEFAULT_CONFIG)
+
+    def test_corrupted_json_falls_back_to_defaults(self):
+        self.path.write_text("{{{broken", encoding="utf-8")
+        with patch.object(ws.log, "warning"):
+            cfg = ws.Config(self.path)
+        self.assertEqual(cfg.min_interval, ws.DEFAULT_CONFIG["min_interval"])
 
 
 class TestICOGeneration(unittest.TestCase):
-    """ICO 图标生成测试。"""
-
     def test_valid_ico_structure(self):
-        ico = _generate_ico_bytes(32, 76, 175, 80)
-        self.assertIsInstance(ico, bytes)
+        ico = ws._generate_ico_bytes(32, 76, 175, 80)
+        reserved, icon_type, count = struct.unpack_from("<HHH", ico, 0)
+        self.assertEqual((reserved, icon_type, count), (0, 1, 1))
         self.assertGreater(len(ico), 100)
 
-        reserved, typ, count = struct.unpack_from("<HHH", ico, 0)
-        self.assertEqual(reserved, 0)
-        self.assertEqual(typ, 1)   # ICO type
-        self.assertEqual(count, 1) # 1 image
-
-    def test_total_size_matches_calculation(self):
+    def test_size_matches_calculation(self):
         for size in (16, 32, 48):
-            ico = _generate_ico_bytes(size, 0, 0, 0)
-            and_row = (size + 7) // 8
-            and_row_padded = (and_row + 3) // 4 * 4  # 4 字节对齐
-            expected = 6 + 16 + 40 + size * size * 4 + and_row_padded * size
-            self.assertEqual(len(ico), expected,
-                             f"Size mismatch for {size}x{size}")
+            with self.subTest(size=size):
+                ico = ws._generate_ico_bytes(size, 0, 0, 0)
+                row = ((size + 7) // 8 + 3) // 4 * 4
+                expected = 6 + 16 + 40 + size * size * 4 + row * size
+                self.assertEqual(len(ico), expected)
 
-    def test_different_sizes(self):
-        for size in (16, 32, 48):
-            ico = _generate_ico_bytes(size, 255, 0, 0)
-            self.assertIsInstance(ico, bytes)
-
-    def test_different_colors(self):
-        for color in ((255, 0, 0), (0, 255, 0), (0, 0, 255), (128, 128, 128)):
-            ico = _generate_ico_bytes(32, *color)
-            self.assertIsInstance(ico, bytes)
-
-    def test_32bit_bpp(self):
-        """验证 bpp 字段为 32。"""
-        ico = _generate_ico_bytes(32, 100, 100, 100)
-        # 目录项偏移 6 bytes header, bpp 在 entry 偏移 6
-        bpp = struct.unpack_from("<H", ico, 6 + 6)[0]
-        self.assertEqual(bpp, 32)
+    def test_bpp_is_32(self):
+        ico = ws._generate_ico_bytes(32, 100, 100, 100)
+        self.assertEqual(struct.unpack_from("<H", ico, 6 + 6)[0], 32)
 
 
-class TestAutoStopTime(unittest.TestCase):
-    """自动停止时间解析测试。"""
+class TestInputStructure(unittest.TestCase):
+    """SendInput 对 cbSize 极其敏感：结构体必须与 Win32 INPUT 完全一致。"""
 
-    @staticmethod
-    def _parse(time_str):
-        """模拟 _check_auto_stop 中的解析逻辑。"""
-        h, m = map(int, time_str.strip().split(":"))
-        from datetime import datetime
-        return datetime.now().replace(hour=h, minute=m, second=0, microsecond=0)
+    def test_input_size_matches_win32(self):
+        expected = 40 if struct.calcsize("P") == 8 else 28
+        self.assertEqual(ctypes.sizeof(ws.INPUT_S), expected)
 
-    def test_standard_times(self):
-        test_cases = [
-            ("18:00", 18, 0),
-            ("09:30", 9, 30),
-            ("00:00", 0, 0),
-            ("23:59", 23, 59),
-        ]
-        for time_str, expected_h, expected_m in test_cases:
-            t = self._parse(time_str)
-            self.assertEqual(t.hour, expected_h,
-                             f"Hour mismatch for {time_str}")
-            self.assertEqual(t.minute, expected_m,
-                             f"Minute mismatch for {time_str}")
+    def test_keyboard_union_offset(self):
+        expected_offset = 8 if struct.calcsize("P") == 8 else 4
+        self.assertEqual(ws.INPUT_S.ki.offset, expected_offset)
 
-    def test_invalid_formats(self):
-        invalid = ["abc", "25:00", "18:00:00", "18:xx", "", ":"]
-        for bad in invalid:
-            with self.assertRaises((ValueError, Exception),
-                                   msg=f"Should raise for '{bad}'"):
-                self._parse(bad)
+    def test_simulate_key_press_uses_correct_cb_size(self):
+        with patch.object(ws.user32, "SendInput", return_value=2) as send:
+            ws.WindowManager.simulate_key_press(0x28)  # VK_DOWN
+            args = send.call_args.args
+            self.assertEqual(args[0], 2)
+            self.assertEqual(args[2], ctypes.sizeof(ws.INPUT_S))
 
 
-class TestConfigEdgeCases(unittest.TestCase):
-    """配置边界条件测试。"""
+class TestSwitchOnce(unittest.TestCase):
+    """覆盖切换决策路径；全部通过 mock 阻止真实窗口/按键操作。"""
 
-    def test_empty_json_object(self):
-        """空 JSON 对象不覆盖默认值。"""
-        tmp = tempfile.mkdtemp()
-        try:
-            path = Path(tmp) / "empty.json"
-            path.write_text("{}", encoding="utf-8")
-            cfg = SimpleConfig(path)
-            self.assertEqual(cfg.data["min_interval"], 120)
-        finally:
-            path.unlink()
-            os.rmdir(tmp)
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="switcher_test_")
+        cfg = ws.Config(Path(self.tmpdir) / "config.json")
+        cfg.data = ws.normalize_config({
+            "min_interval": 10,
+            "max_interval": 10,
+            "idle_threshold": 0,
+            "input_sim_enabled": False,
+        })
+        self.engine = ws.SwitcherEngine(cfg)
 
-    def test_extra_keys_ignored(self):
-        """JSON 中多余的键不影响加载。"""
-        tmp = tempfile.mkdtemp()
-        try:
-            path = Path(tmp) / "extra.json"
-            path.write_text('{"unknown_key": 123, "min_interval": 50}',
-                            encoding="utf-8")
-            cfg = SimpleConfig(path)
-            self.assertEqual(cfg.data["min_interval"], 50)
-            self.assertNotIn("unknown_key", cfg.data)
-        finally:
-            path.unlink()
-            os.rmdir(tmp)
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _window_patches(self, windows=None, foreground=1, idle=999):
+        if windows is None:
+            windows = [(1, "窗口A"), (2, "窗口B")]
+        return (
+            patch.object(ws.WindowManager, "enum_visible_windows", return_value=windows),
+            patch.object(ws.WindowManager, "get_foreground_window", return_value=foreground),
+            patch.object(ws.WindowManager, "get_idle_seconds", return_value=idle),
+            patch.object(ws.WindowManager, "switch_to_window"),
+            patch.object(ws.WindowManager, "simulate_scroll_action"),
+        )
+
+    def test_switch_once_actually_switches(self):
+        """回归测试：原实现因 target_title 未定义导致此处抛 NameError。"""
+        with ExitStack() as stack:
+            mocks = [stack.enter_context(p) for p in self._window_patches()]
+            self.engine._switch_once()
+            switch_mock = mocks[3]
+            switch_mock.assert_called_once()
+            self.assertIn(switch_mock.call_args.args[0], (1, 2))
+            mocks[4].assert_not_called()
+
+    def test_idle_user_skips_switch(self):
+        self.engine.config.data["idle_threshold"] = 60
+        with ExitStack() as stack:
+            mocks = [stack.enter_context(p) for p in self._window_patches(idle=5)]
+            self.engine._switch_once()
+            mocks[3].assert_not_called()
+
+    def test_no_visible_window_skips_switch(self):
+        with ExitStack() as stack:
+            mocks = [stack.enter_context(p) for p in self._window_patches(windows=[])]
+            self.engine._switch_once()
+            mocks[3].assert_not_called()
+
+    def test_input_simulation_when_enabled(self):
+        self.engine.config.data["input_sim_enabled"] = True
+        self.engine.config.data["input_sim_chance"] = 1.0
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(ws.time, "sleep"))
+            mocks = [stack.enter_context(p) for p in self._window_patches()]
+            self.engine._switch_once()
+            mocks[4].assert_called_once()
+
+    def test_switch_now_works_while_running(self):
+        self.engine.running = True
+        with patch.object(self.engine, "_switch_once") as switch_mock:
+            self.engine.switch_now()
+            switch_mock.assert_called_once()
+
+
+class TestAutoStop(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="switcher_test_")
+        cfg = ws.Config(Path(self.tmpdir) / "config.json")
+        now_text = datetime.now().strftime("%H:%M")
+        cfg.data = ws.normalize_config({"auto_stop_time": now_text})
+        self.engine = ws.SwitcherEngine(cfg)
+        self.engine.running = True
+        # 模拟 _check_auto_stop 运行在切换线程内：旧的 stop() 会 self.join() 崩溃
+        self.engine._thread = threading.current_thread()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def test_auto_stop_triggers_callback_without_self_join(self):
+        called = []
+        self.engine.set_stop_callback(lambda: called.append(True))
+        result = self.engine._check_auto_stop()
+
+        self.assertTrue(result)
+        self.assertFalse(self.engine.running)
+        self.assertEqual(called, [True])
+
+    def test_auto_stop_triggers_only_once_per_day(self):
+        called = []
+        self.engine.set_stop_callback(lambda: called.append(True))
+        self.assertTrue(self.engine._check_auto_stop())
+        self.assertFalse(self.engine._check_auto_stop())
+        self.assertEqual(called, [True])
+
+    def test_auto_stop_disabled_when_empty(self):
+        self.engine.config.data["auto_stop_time"] = ""
+        self.assertFalse(self.engine._check_auto_stop())
 
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-    input("\nPress Enter to close...")

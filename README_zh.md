@@ -26,7 +26,7 @@
 ## 快速开始
 
 ### 方式一：预构建 EXE（最简单，无需 Python）
-下载仓库中的 **`WindowSwitcher-win64.exe`**，双击即可运行，无需安装 Python。
+仓库中的 `WindowSwitcher-win64.exe` 为历史构建；源码更新后请用 `build.bat` 重新生成再使用。不想构建可走方式二/四。
 
 ### 方式二：双击 BAT（需 Python）
 双击 **`启动.bat`**，程序静默启动，系统托盘出现圆形图标。
@@ -40,7 +40,13 @@ pythonw window_switcher.pyw
 ```
 
 ### 自行打包
-运行 `build.bat` 即可用 Nuitka 打包为独立 EXE，需要本地安装 Python 3.8+。
+运行 `build.bat` 即可用 Nuitka 打包为独立 EXE，需要本地安装**带 tkinter** 的 Python 3.8+。
+
+### 运行测试
+```bash
+python test_window_switcher.py
+```
+测试直接导入真实源码，覆盖配置归一化、时间解析、窗口切换路径与自动停止，不需要 tkinter。
 
 ## 使用说明
 
@@ -53,11 +59,12 @@ pythonw window_switcher.pyw
 ### 右键菜单
 | 菜单项 | 功能 |
 |---|---|
-| ▶ 开始切换 | 启动定时随机切换 |
-| ⏹ 停止切换 | 暂停切换 |
-| 🔄 立即切换 | 手动触发一次切换 |
-| ⚙ 设置... | 配置间隔、空闲检测、自动停止 |
-| ❌ 退出 | 退出程序 |
+| 开始切换 / 停止切换 | 启动或暂停定时随机切换（不可用的那项会置灰） |
+| 立即切换一次 | 手动触发一次切换 |
+| 设置... | 打开统一设置窗口：间隔、连切、空闲检测、自动停止、按键模拟 |
+| 退出 | 退出程序 |
+
+菜单底部会显示当前状态（运行中 / 已停止）。
 
 ### 图标含义
 - 🟢 **绿色** — 切换运行中
@@ -75,6 +82,8 @@ pythonw window_switcher.pyw
 | `burst_chance` | 0.15 | 0–1 | 每次触发连切的概率 |
 | `idle_threshold` | 60 | 0–600 | 用户 N 秒内有操作则跳过切换（0=关闭） |
 | `auto_stop_time` | "18:00" | "HH:MM" 或 "" | 每日自动停止时间（空=关闭） |
+| `input_sim_enabled` | true | true/false | 切换后是否模拟翻页/滚动 |
+| `input_sim_chance` | 0.5 | 0–1 | 每次切换后模拟按键的概率 |
 
 ### 配置示例
 ```json
@@ -84,7 +93,9 @@ pythonw window_switcher.pyw
   "burst_enabled": true,
   "burst_chance": 0.15,
   "idle_threshold": 60,
-  "auto_stop_time": "18:00"
+  "auto_stop_time": "18:00",
+  "input_sim_enabled": true,
+  "input_sim_chance": 0.5
 }
 ```
 
@@ -115,10 +126,10 @@ pythonw window_switcher.pyw
 ## 安全说明
 
 - **无网络连接** — 完全离线运行
-- **无文件读写** — 仅读写自身目录下的配置文件
+- **文件访问范围有限** — 仅读写脚本目录下的 `switcher_config.json` 与滚动日志 `switcher_log.txt`；托盘图标为系统临时目录中的临时文件，退出时清理
 - **无系统修改** — 仅调用标准 Windows API
-- **无编译二进制** — 纯 Python 脚本，源码完全可审计
-- **无数据收集** — 不记录、不上传任何信息
+- **源码可审计** — 主程序为纯 Python；仓库内的 EXE 是可选构建产物，可用 `build.bat` 从源码重新生成
+- **无数据收集** — 不上传任何信息；日志仅保存在本机
 
 ## 常见问题
 
@@ -126,7 +137,7 @@ pythonw window_switcher.pyw
 答：图标可能被折叠在任务栏溢出区。点击任务栏右下角的 `^` 箭头，找到图标后拖到可见区域。
 
 **问：会触发杀毒软件吗？**
-答：不会。程序只使用标准 Windows API，不含编译二进制、不下载文件、不修改系统。
+答：源码只调用标准 Windows API，不下载文件、不修改系统。若使用 EXE，请优先自行用 `build.bat` 从源码构建，以便核对。
 
 **问：怎么调整切换频率？**
 答：右键托盘图标 → 设置，或直接编辑 `switcher_config.json`。
@@ -142,7 +153,7 @@ pythonw window_switcher.pyw
 
 ## 合规使用声明
 
-本工具仅允许用于个人合法办公场景，例如：
+本工具会定时切换窗口并可选模拟按键，仅允许在你有权控制的设备上用于合法场景，例如：
 - 临时离开工位时维持系统会话
 - 离线任务挂机保持运行状态
 

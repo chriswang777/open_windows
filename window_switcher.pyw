@@ -22,8 +22,6 @@ import os
 import sys
 import tempfile
 import atexit
-import tkinter as tk
-from tkinter import simpledialog
 from pathlib import Path
 
 import logging
@@ -51,6 +49,8 @@ def _setup_logging():
 
     logger = logging.getLogger("switcher")
     logger.setLevel(logging.DEBUG)
+    if logger.handlers:
+        return logger
 
     # 文件 handler：轮转，最多 5 个备份
     fh = RotatingFileHandler(
@@ -71,6 +71,127 @@ def _setup_logging():
     return logger
 
 log = _setup_logging()
+
+# tkinter 延迟加载：纯逻辑（配置/切换决策）在没有 tkinter 的环境也能导入测试
+_tk = None
+_messagebox = None
+_ttk = None
+
+
+def _load_tk():
+    """按需加载 tkinter / ttk / messagebox。"""
+    global _tk, _messagebox, _ttk
+    if _tk is None:
+        import tkinter as tk
+        from tkinter import messagebox, ttk
+        _tk, _messagebox, _ttk = tk, messagebox, ttk
+    return _tk, _messagebox, _ttk
+
+
+# =============================================================================
+# 配置默认值与纯工具函数（不依赖 WinAPI，便于单元测试）
+# =============================================================================
+
+DEFAULT_CONFIG = {
+    "min_interval": 120,
+    "max_interval": 300,
+    "burst_enabled": True,
+    "burst_chance": 0.15,
+    "idle_threshold": 60,
+    "auto_stop_time": "18:00",
+    "input_sim_enabled": True,
+    "input_sim_chance": 0.5,
+}
+
+
+def parse_hhmm(value):
+    """解析 'HH:MM'，返回 (hour, minute)；空值或非法值返回 None。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour, minute
+    return None
+
+
+def _as_int(value, default, low, high):
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return max(low, min(high, number))
+
+
+def _as_float(value, default, low, high):
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if number != number or number in (float("inf"), float("-inf")):
+        return default
+    return max(low, min(high, number))
+
+
+def _as_bool(value, default):
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "y", "on"):
+            return True
+        if text in ("0", "false", "no", "n", "off"):
+            return False
+    return default
+
+
+def normalize_config(data):
+    """把任意配置字典归一化为合法值，返回新字典。"""
+    result = dict(DEFAULT_CONFIG)
+    if not isinstance(data, dict):
+        return result
+
+    result["min_interval"] = _as_int(
+        data.get("min_interval"), DEFAULT_CONFIG["min_interval"], 10, 3600
+    )
+    result["max_interval"] = _as_int(
+        data.get("max_interval"), DEFAULT_CONFIG["max_interval"], 10, 3600
+    )
+    if result["max_interval"] < result["min_interval"]:
+        result["max_interval"] = result["min_interval"]
+
+    result["burst_enabled"] = _as_bool(
+        data.get("burst_enabled"), DEFAULT_CONFIG["burst_enabled"]
+    )
+    result["burst_chance"] = _as_float(
+        data.get("burst_chance"), DEFAULT_CONFIG["burst_chance"], 0.0, 1.0
+    )
+    result["idle_threshold"] = _as_int(
+        data.get("idle_threshold"), DEFAULT_CONFIG["idle_threshold"], 0, 600
+    )
+
+    stop = data.get("auto_stop_time", DEFAULT_CONFIG["auto_stop_time"])
+    if isinstance(stop, str):
+        stop = stop.strip()
+        if stop == "" or parse_hhmm(stop) is not None:
+            result["auto_stop_time"] = stop
+
+    result["input_sim_enabled"] = _as_bool(
+        data.get("input_sim_enabled"), DEFAULT_CONFIG["input_sim_enabled"]
+    )
+    result["input_sim_chance"] = _as_float(
+        data.get("input_sim_chance"), DEFAULT_CONFIG["input_sim_chance"], 0.0, 1.0
+    )
+    return result
+
 
 # =============================================================================
 # ICO 图标生成（纯 Python，无外部依赖）
@@ -93,21 +214,47 @@ def _generate_ico_bytes(size=32, r=76, g=175, b=80):
         0, 0, 0, 0,   # 其余字段
     )
 
-    # 像素数据（32-bit BGRA，自底向上）
+    # 像素数据（32-bit BGRA，自底向上）。4x 超采样做抗锯齿 + 轻微渐变/描边
     pixels = bytearray()
     center = (size - 1) / 2.0
-    radius = size / 2.0 - 1.5
+    radius = size / 2.0 - 1.0
+    supersample = 4
 
     # BMP 从底行到顶行
     for y in range(size - 1, -1, -1):
         for x in range(size):
-            dx = x - center
-            dy = y - center
-            dist = (dx * dx + dy * dy) ** 0.5
-            if dist <= radius:
-                pixels.extend([b, g, r, 255])  # BGRA 不透明
+            weight = 0.0
+            sum_r = sum_g = sum_b = 0.0
+            for sy in range(supersample):
+                for sx in range(supersample):
+                    px = x + (sx + 0.5) / supersample
+                    py = y + (sy + 0.5) / supersample
+                    dx = px - center
+                    dy = py - center
+                    dist = (dx * dx + dy * dy) ** 0.5
+                    coverage = min(1.0, max(0.0, radius - dist + 0.5))
+                    if coverage <= 0:
+                        continue
+                    # 左上略亮、右下略暗，外圈加描边
+                    t = (dx + dy) / (2.0 * radius)
+                    shade = 1.08 - 0.30 * (t + 1.0) / 2.0
+                    if dist > radius - 1.2:
+                        shade *= 0.75
+                    sum_r += min(255, max(0, r * shade)) * coverage
+                    sum_g += min(255, max(0, g * shade)) * coverage
+                    sum_b += min(255, max(0, b * shade)) * coverage
+                    weight += coverage
+
+            if weight > 0:
+                alpha = int(round(255 * weight / (supersample * supersample)))
+                pixels.extend([
+                    int(sum_b / weight),
+                    int(sum_g / weight),
+                    int(sum_r / weight),
+                    alpha,
+                ])
             else:
-                pixels.extend([0, 0, 0, 0])     # 完全透明
+                pixels.extend([0, 0, 0, 0])
 
     # AND mask (1 bit per pixel, 4-byte aligned per row)
     and_row_bytes = (size + 7) // 8
@@ -157,8 +304,8 @@ def _safe_unlink(path):
 # Windows API 类型与常量
 # =============================================================================
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 dwmapi = ctypes.windll.dwmapi
 shell32 = ctypes.windll.shell32
 
@@ -180,15 +327,27 @@ class KEYBDINPUT_S(Structure):
         ("wScan", wintypes.WORD),
         ("dwFlags", wintypes.DWORD),
         ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
+        ("dwExtraInfo", UINT_PTR),
     ]
 
-class INPUT_S(Structure):
-    _fields_ = [
-        ("type", wintypes.DWORD),
-        ("ki", KEYBDINPUT_S),
-        ("_pad", ctypes.c_byte * 16),  # 补齐到 40 bytes 对齐
-    ]
+
+# INPUT = DWORD type + 4 字节对齐填充（仅 64 位）+ 32/24 字节 union。
+# 必须与 Win32 的 sizeof(INPUT) 一致：x64=40，x86=28，否则 SendInput 直接失败。
+if ctypes.sizeof(ctypes.c_void_p) == 8:
+    class INPUT_S(Structure):
+        _fields_ = [
+            ("type", wintypes.DWORD),
+            ("_pad0", wintypes.DWORD),
+            ("ki", KEYBDINPUT_S),
+            ("_pad1", ctypes.c_byte * 8),
+        ]
+else:
+    class INPUT_S(Structure):
+        _fields_ = [
+            ("type", wintypes.DWORD),
+            ("ki", KEYBDINPUT_S),
+            ("_pad1", ctypes.c_byte * 8),
+        ]
 
 user32.SendInput.argtypes = [wintypes.UINT, POINTER(INPUT_S), ctypes.c_int]
 user32.SendInput.restype = wintypes.UINT
@@ -376,9 +535,6 @@ kernel32.GetTickCount.restype = wintypes.DWORD
 kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
 kernel32.CreateMutexW.restype = wintypes.HANDLE
 
-kernel32.GetLastError.argtypes = []
-kernel32.GetLastError.restype = wintypes.DWORD
-
 # =============================================================================
 # 窗口管理器
 # =============================================================================
@@ -456,7 +612,12 @@ class WindowManager:
         inp_up.ki.dwFlags = KEYEVENTF_KEYUP
 
         inputs = (INPUT_S * 2)(inp_down, inp_up)
-        user32.SendInput(2, inputs, ctypes.sizeof(INPUT_S))
+        sent = user32.SendInput(2, inputs, ctypes.sizeof(INPUT_S))
+        if sent != 2:
+            log.warning(
+                "SendInput failed: sent=%d/2, error=%d",
+                sent, ctypes.get_last_error()
+            )
 
     @staticmethod
     def simulate_scroll_action():
@@ -513,16 +674,7 @@ class WindowManager:
 class Config:
     """持久化配置，以 JSON 文件保存在脚本同目录。"""
 
-    DEFAULT = {
-        "min_interval": 120,       # 最小间隔（秒）
-        "max_interval": 300,       # 最大间隔（秒）
-        "burst_enabled": True,     # 是否启用连切模式
-        "burst_chance": 0.15,      # 连切触发概率
-        "idle_threshold": 60,      # 空闲阈值（秒），0=关闭
-        "auto_stop_time": "18:00", # 每日自动停止时间，"":关闭
-        "input_sim_enabled": True,  # 键盘模拟开关
-        "input_sim_chance": 0.5,    # 每次切换后触发概率
-    }
+    DEFAULT = DEFAULT_CONFIG
 
     def __init__(self, path=None):
         if path is None:
@@ -536,24 +688,24 @@ class Config:
         self.load()
 
     def load(self):
-        """从文件加载配置。"""
-        if self.path.exists():
-            try:
-                with open(self.path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                for key in self.DEFAULT:
-                    if key in loaded:
-                        self.data[key] = loaded[key]
-            except (json.JSONDecodeError, IOError):
-                pass
+        """从文件加载配置；非法或缺失的值回退到默认值。"""
+        if not self.path.exists():
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            self.data = normalize_config(loaded)
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+            log.warning("Failed to load config %s: %s", self.path, exc)
 
     def save(self):
-        """将配置写入文件。"""
+        """将配置归一化后写入文件。"""
+        self.data = normalize_config(self.data)
         try:
             with open(self.path, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False, indent=2)
-        except IOError:
-            pass
+        except OSError as exc:
+            log.warning("Failed to save config %s: %s", self.path, exc)
 
     @property
     def min_interval(self):
@@ -571,6 +723,22 @@ class Config:
     def burst_chance(self):
         return self.data["burst_chance"]
 
+    @property
+    def idle_threshold(self):
+        return self.data["idle_threshold"]
+
+    @property
+    def auto_stop_time(self):
+        return self.data["auto_stop_time"]
+
+    @property
+    def input_sim_enabled(self):
+        return self.data["input_sim_enabled"]
+
+    @property
+    def input_sim_chance(self):
+        return self.data["input_sim_chance"]
+
 
 # =============================================================================
 # 切换引擎
@@ -585,7 +753,8 @@ class SwitcherEngine:
         self._stop_event = threading.Event()
         self._thread = None
         self._last_hwnd = None
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()          # 保护 _last_hwnd
+        self._switch_lock = threading.Lock()   # 串行化切换，避免并发
         self._auto_stop_triggered_date = None  # 记录触发过的日期
         self._notify_stop_cb = None  # 自动停止时的托盘更新回调
 
@@ -606,29 +775,31 @@ class SwitcherEngine:
         self._thread.start()
 
     def stop(self):
-        """停止切换线程。"""
+        """停止切换线程；从切换线程内部调用时不会自我 join。"""
         if not self.running:
             return
         log.info("Switcher stopped")
         self.running = False
         self._stop_event.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+        thread = self._thread
+        if thread and thread.is_alive() and threading.current_thread() is not thread:
+            thread.join(timeout=2.0)
 
     def switch_now(self):
-        """立即执行一次窗口切换（供手动触发）。"""
-        if self.running:
-            return  # 引擎运行中时由线程管理
-        self._switch_once()
+        """立即执行一次窗口切换；运行中也可调用，且与自动切换串行执行。"""
+        with self._switch_lock:
+            self._switch_once()
 
     def _run(self):
         """切换线程主循环 — 随机间隔 + 随机连切 + 空闲检测 + 自动停止。"""
         while not self._stop_event.is_set():
             try:
-                self._check_auto_stop()
-                self._do_switch_cycle()
-            except Exception as e:
-                log.debug("Switch cycle error: %s", e)
+                if self._check_auto_stop():
+                    break
+                with self._switch_lock:
+                    self._do_switch_cycle()
+            except Exception:
+                log.exception("Switch cycle error")
 
             wait = random.uniform(
                 self.config.min_interval,
@@ -637,41 +808,43 @@ class SwitcherEngine:
             self._stop_event.wait(wait)
 
     def _check_auto_stop(self):
-        """检查是否到达每日自动停止时间。"""
-        stop_time_str = self.config.data.get("auto_stop_time", "")
-        if not stop_time_str or not stop_time_str.strip():
-            return  # 功能关闭
+        """检查是否到达每日自动停止时间，返回本次是否已触发。"""
+        stop_text = self.config.auto_stop_time
+        parsed = parse_hhmm(stop_text)
+        if parsed is None:
+            return False  # 配置为空或格式非法：功能关闭
 
-        try:
-            from datetime import datetime, date
-            now = datetime.now()
-            target_h, target_m = map(int, stop_time_str.strip().split(":"))
-            target_time = now.replace(hour=target_h, minute=target_m, second=0, microsecond=0)
+        from datetime import datetime, date
+        now = datetime.now()
+        target_time = now.replace(
+            hour=parsed[0], minute=parsed[1], second=0, microsecond=0
+        )
 
-            # 只在达到后的 5 分钟窗口内触发（防止超时等待期间重复检查）
-            if now < target_time:
-                return  # 还没到时间
+        # 只在到达后的 5 分钟窗口内触发（防止长间隔等待期间漏检）
+        if now < target_time or (now - target_time).total_seconds() > 300:
+            return False
 
-            if (now - target_time).total_seconds() > 300:
-                return  # 超过窗口期
+        today = date.today()
+        if self._auto_stop_triggered_date == today:
+            return False
 
-            today = date.today()
-            if self._auto_stop_triggered_date == today:
-                return  # 今天已触发过
+        self._auto_stop_triggered_date = today
+        log.info("Auto-stop triggered at %s", stop_text)
+        self.stop()
 
-            self._auto_stop_triggered_date = today
-            log.info("Auto-stop triggered at %s", stop_time_str.strip())
-            self.stop()
-
-            # 通知托盘更新（通过 after 回调）
-            if hasattr(self, '_notify_stop_cb') and self._notify_stop_cb:
+        # 通知托盘更新（通过 after 回调切回主线程）
+        if self._notify_stop_cb:
+            try:
                 self._notify_stop_cb()
-
-        except (ValueError, Exception):
-            pass  # 时间格式异常，静默跳过
+            except Exception:
+                log.exception("Auto-stop callback failed")
+        return True
 
     def _do_switch_cycle(self):
         """执行一次切换周期（可能包含连切）。"""
+        if self._stop_event.is_set():
+            return
+
         should_burst = (
             self.config.burst_enabled
             and random.random() < self.config.burst_chance
@@ -691,7 +864,7 @@ class SwitcherEngine:
     def _switch_once(self):
         """执行一次窗口切换（含空闲检测）。"""
         # 空闲检测：如果用户最近有操作，跳过本次切换
-        threshold = self.config.data.get("idle_threshold", 0)
+        threshold = self.config.idle_threshold
         if threshold > 0:
             idle_sec = WindowManager.get_idle_seconds()
             if 0 <= idle_sec < threshold:
@@ -710,23 +883,22 @@ class SwitcherEngine:
             if not candidates:
                 candidates = windows
 
-        target_hwnd, _ = random.choice(candidates)
+        target_hwnd, target_title = random.choice(candidates)
 
         with self._lock:
             if len(candidates) > 1 and target_hwnd == self._last_hwnd:
                 others = [(h, t) for h, t in candidates if h != self._last_hwnd]
                 if others:
-                    target_hwnd, _ = random.choice(others)
+                    target_hwnd, target_title = random.choice(others)
             self._last_hwnd = target_hwnd
 
-        log.debug("Switched to: %s", target_title)
+        log.debug("Switched to: %s (hwnd=%s)", target_title, target_hwnd)
         WindowManager.switch_to_window(target_hwnd)
 
         # 键盘模拟：切过去后随机按几下，看起来像在浏览
-        if self.config.data.get("input_sim_enabled", True):
-            if random.random() < self.config.data.get("input_sim_chance", 0.5):
-                time.sleep(0.3)  # 等窗口完全前台化
-                WindowManager.simulate_scroll_action()
+        if self.config.input_sim_enabled and random.random() < self.config.input_sim_chance:
+            time.sleep(0.3)  # 等窗口完全前台化
+            WindowManager.simulate_scroll_action()
 
 
 # =============================================================================
@@ -753,11 +925,12 @@ class TrayApp:
     CMD_EXIT = 1005
 
     def __init__(self):
+        self._tk, self._messagebox, self._ttk = _load_tk()
         self.config = Config()
         self.engine = SwitcherEngine(self.config)
         def _on_auto_stop():
             self._update_tray()
-            stop_time = self.config.data.get("auto_stop_time", "18:00")
+            stop_time = self.config.auto_stop_time
             self._show_balloon("窗口切换器", "已到 %s，切换自动停止" % stop_time)
         self.engine.set_stop_callback(lambda: self._root.after(0, _on_auto_stop))
         self._running = True
@@ -771,7 +944,7 @@ class TrayApp:
         self._tray_added = False
 
         # tkinter 根窗口（隐藏，仅用于消息泵）
-        self._root = tk.Tk()
+        self._root = self._tk.Tk()
         self._root.withdraw()
         self._root.title("WindowSwitcher_TrayHost")
         self._root.protocol("WM_DELETE_WINDOW", lambda: None)  # 禁用关闭按钮
@@ -902,6 +1075,7 @@ class TrayApp:
         self._nid.szInfo = message
         self._nid.uTimeoutOrVersion = 3000  # 3 秒
         shell32.Shell_NotifyIconW(NIM_MODIFY, byref(self._nid))
+        self._nid.uTimeoutOrVersion = 4  # 恢复版本号，避免影响后续 NIM_SETVERSION
 
     def _show_popup_menu(self):
         """在光标位置显示 Win32 右键弹出菜单。"""
@@ -911,20 +1085,21 @@ class TrayApp:
         menu = user32.CreatePopupMenu()
 
         if running:
-            user32.AppendMenuW(menu, MF_STRING, self.CMD_STOP, "⏹  停止切换")
-            user32.AppendMenuW(menu, MF_STRING, self.CMD_SWITCH_NOW, "🔄 立即切换")
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, "开始切换")
+            user32.AppendMenuW(menu, MF_STRING, self.CMD_STOP, "停止切换")
         else:
-            user32.AppendMenuW(menu, MF_STRING, self.CMD_START, "▶  开始切换")
-            user32.AppendMenuW(menu, MF_STRING, self.CMD_SWITCH_NOW, "🔄 立即切换")
+            user32.AppendMenuW(menu, MF_STRING, self.CMD_START, "开始切换")
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, "停止切换")
+        user32.AppendMenuW(menu, MF_STRING, self.CMD_SWITCH_NOW, "立即切换一次")
 
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        user32.AppendMenuW(menu, MF_STRING, self.CMD_SETTINGS, "⚙  设置间隔...")
+        user32.AppendMenuW(menu, MF_STRING, self.CMD_SETTINGS, "设置...")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
 
-        status_text = "📊 状态: 运行中" if running else "📊 状态: 已停止"
+        status_text = "状态：运行中" if running else "状态：已停止"
         user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_text)
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        user32.AppendMenuW(menu, MF_STRING, self.CMD_EXIT, "❌  退出")
+        user32.AppendMenuW(menu, MF_STRING, self.CMD_EXIT, "退出")
 
         # 设置默认项
         user32.SetMenuDefaultItem(menu, self.CMD_STOP if running else self.CMD_START, False)
@@ -995,81 +1170,149 @@ class TrayApp:
         t.start()
 
     def _on_settings(self):
-        """打开设置对话框 — 配置所有参数。"""
+        """打开统一设置窗口（单个表单，替代连续弹窗）。"""
+        existing = getattr(self, "_settings_window", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:
+                pass
+
+        tk, ttk = self._tk, self._ttk
+        dialog = tk.Toplevel(self._root)
+        self._settings_window = dialog
+        dialog.title("窗口切换器 — 设置")
+        dialog.resizable(False, False)
+        dialog.attributes("-topmost", True)
         try:
-            dialog = tk.Toplevel(self._root)
-            dialog.withdraw()
-            dialog.attributes("-topmost", True)
+            dialog.iconbitmap(self._ico_green)
+        except Exception:
+            pass
 
-            # 最小间隔
-            min_val = simpledialog.askinteger(
-                "设置 - 最小间隔",
-                "最小间隔（秒）\n当前: %d\n\n两次切换之间的最短时间" % self.config.min_interval,
-                initialvalue=self.config.min_interval,
-                minvalue=10, maxvalue=3600,
-                parent=dialog,
+        width, height = 470, 430
+        screen_w = dialog.winfo_screenwidth()
+        screen_h = dialog.winfo_screenheight()
+        dialog.geometry("%dx%d+%d+%d" % (
+            width, height, (screen_w - width) // 2, (screen_h - height) // 2
+        ))
+
+        style = ttk.Style(dialog)
+        style.configure("TLabel", font=("Microsoft YaHei UI", 10))
+        style.configure("TButton", font=("Microsoft YaHei UI", 10), padding=5)
+        style.configure("TCheckbutton", font=("Microsoft YaHei UI", 10))
+        style.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 10, "bold"))
+
+        cfg = self.config
+        v_min = tk.IntVar(value=cfg.min_interval)
+        v_max = tk.IntVar(value=cfg.max_interval)
+        v_burst = tk.BooleanVar(value=cfg.burst_enabled)
+        v_burst_pct = tk.IntVar(value=round(cfg.burst_chance * 100))
+        v_idle = tk.IntVar(value=cfg.idle_threshold)
+        v_stop = tk.StringVar(value=cfg.auto_stop_time)
+        v_sim = tk.BooleanVar(value=cfg.input_sim_enabled)
+        v_sim_pct = tk.IntVar(value=round(cfg.input_sim_chance * 100))
+        burst_label = tk.StringVar(value="%d%%" % v_burst_pct.get())
+        sim_label = tk.StringVar(value="%d%%" % v_sim_pct.get())
+
+        host = ttk.Frame(dialog, padding=14)
+        host.pack(fill="both", expand=True)
+
+        def add_scale(parent, row, text, var, label_var):
+            ttk.Label(parent, text=text).grid(row=row, column=0, sticky="w", pady=4)
+            ttk.Scale(
+                parent, from_=0, to=100, orient="horizontal",
+                variable=var, length=210,
+                command=lambda value: label_var.set("%d%%" % int(float(value))),
+            ).grid(row=row, column=1, sticky="w", pady=4)
+            ttk.Label(parent, textvariable=label_var, width=5).grid(
+                row=row, column=2, sticky="w", pady=4
             )
-            if min_val is not None:
-                self.config.data["min_interval"] = min_val
 
-            # 最大间隔
-            max_val = simpledialog.askinteger(
-                "设置 - 最大间隔",
-                "最大间隔（秒）\n当前: %d\n\n两次切换之间的最长时间" % self.config.max_interval,
-                initialvalue=self.config.max_interval,
-                minvalue=10, maxvalue=3600,
-                parent=dialog,
-            )
-            if max_val is not None:
-                if max_val < self.config.data["min_interval"]:
-                    max_val = self.config.data["min_interval"]
-                self.config.data["max_interval"] = max_val
+        frame_rhythm = ttk.LabelFrame(host, text="切换节奏", padding=10)
+        frame_rhythm.pack(fill="x", pady=(0, 10))
+        ttk.Label(frame_rhythm, text="最小间隔").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Spinbox(frame_rhythm, from_=10, to=3600, textvariable=v_min, width=8).grid(
+            row=0, column=1, sticky="w", pady=4
+        )
+        ttk.Label(frame_rhythm, text="秒").grid(row=0, column=2, sticky="w", pady=4)
+        ttk.Label(frame_rhythm, text="最大间隔").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Spinbox(frame_rhythm, from_=10, to=3600, textvariable=v_max, width=8).grid(
+            row=1, column=1, sticky="w", pady=4
+        )
+        ttk.Label(frame_rhythm, text="秒").grid(row=1, column=2, sticky="w", pady=4)
+        ttk.Checkbutton(
+            frame_rhythm, text="启用连切（偶尔快速切换 2–3 次）", variable=v_burst
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        add_scale(frame_rhythm, 3, "连切概率", v_burst_pct, burst_label)
 
-            if self.config.data["max_interval"] < self.config.data["min_interval"]:
-                self.config.data["max_interval"] = self.config.data["min_interval"]
+        frame_smart = ttk.LabelFrame(host, text="智能行为", padding=10)
+        frame_smart.pack(fill="x", pady=(0, 10))
+        ttk.Label(frame_smart, text="空闲检测").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Spinbox(frame_smart, from_=0, to=600, textvariable=v_idle, width=8).grid(
+            row=0, column=1, sticky="w", pady=4
+        )
+        ttk.Label(frame_smart, text="秒内有操作则跳过（0 = 关闭）").grid(
+            row=0, column=2, sticky="w", pady=4
+        )
+        ttk.Label(frame_smart, text="自动停止").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frame_smart, textvariable=v_stop, width=10).grid(
+            row=1, column=1, sticky="w", pady=4
+        )
+        ttk.Label(frame_smart, text="HH:MM，留空 = 不自动停止").grid(
+            row=1, column=2, sticky="w", pady=4
+        )
+        ttk.Checkbutton(
+            frame_smart, text="切换后模拟按键（PageDown / Down）", variable=v_sim
+        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        add_scale(frame_smart, 3, "模拟概率", v_sim_pct, sim_label)
 
-            # 空闲阈值
-            idle_threshold = self.config.data.get("idle_threshold", 60)
-            idle_val = simpledialog.askinteger(
-                "设置 - 空闲阈值",
-                "空闲阈值（秒，0=关闭）\n当前: %d\n\n用户最近N秒内有操作则跳过切换" % idle_threshold,
-                initialvalue=idle_threshold,
-                minvalue=0, maxvalue=600,
-                parent=dialog,
-            )
-            if idle_val is not None:
-                self.config.data["idle_threshold"] = idle_val
+        def restore_defaults():
+            defaults = DEFAULT_CONFIG
+            v_min.set(defaults["min_interval"])
+            v_max.set(defaults["max_interval"])
+            v_burst.set(defaults["burst_enabled"])
+            v_burst_pct.set(round(defaults["burst_chance"] * 100))
+            v_idle.set(defaults["idle_threshold"])
+            v_stop.set(defaults["auto_stop_time"])
+            v_sim.set(defaults["input_sim_enabled"])
+            v_sim_pct.set(round(defaults["input_sim_chance"] * 100))
+            burst_label.set("%d%%" % v_burst_pct.get())
+            sim_label.set("%d%%" % v_sim_pct.get())
 
-            # 自动停止时间
-            auto_stop = self.config.data.get("auto_stop_time", "18:00")
-            stop_val = simpledialog.askstring(
-                "设置 - 自动停止时间",
-                "自动停止时间（HH:MM，空=关闭）\n当前: %s\n\n每天到达此时间自动停止切换" % auto_stop,
-                initialvalue=auto_stop,
-                parent=dialog,
-            )
-            if stop_val is not None:
-                # 简单校验 HH:MM 格式
-                stop_val = stop_val.strip()
-                if stop_val == "" or (len(stop_val) == 5 and stop_val[2] == ":"):
-                    self.config.data["auto_stop_time"] = stop_val
-
-            # 键盘模拟开关
-            input_sim = self.config.data.get("input_sim_enabled", True)
-            sim_val = simpledialog.askstring(
-                "设置 - 按键模拟",
-                "切换后模拟按键（是/否）\n当前: %s\n\n切换窗口后随机模拟翻页/滚动" % ("是" if input_sim else "否"),
-                initialvalue="yes" if input_sim else "no",
-                parent=dialog,
-            )
-            if sim_val is not None:
-                self.config.data["input_sim_enabled"] = sim_val.strip().lower().startswith("y")
-
+        def on_save():
+            stop_text = v_stop.get().strip()
+            if stop_text and parse_hhmm(stop_text) is None:
+                self._messagebox.showerror(
+                    "设置", "自动停止时间格式不正确，请使用 HH:MM，例如 18:00",
+                    parent=dialog,
+                )
+                return
+            self.config.data = normalize_config({
+                "min_interval": v_min.get(),
+                "max_interval": v_max.get(),
+                "burst_enabled": v_burst.get(),
+                "burst_chance": v_burst_pct.get() / 100.0,
+                "idle_threshold": v_idle.get(),
+                "auto_stop_time": stop_text,
+                "input_sim_enabled": v_sim.get(),
+                "input_sim_chance": v_sim_pct.get() / 100.0,
+            })
             self.config.save()
             dialog.destroy()
 
-        except Exception:
-            pass
+        buttons = ttk.Frame(host)
+        buttons.pack(fill="x", pady=(4, 0))
+        ttk.Button(buttons, text="恢复默认", command=restore_defaults).pack(side="left")
+        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="right", padx=(8, 0))
+        ttk.Button(buttons, text="保存", command=on_save).pack(side="right")
+
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.bind("<Destroy>", lambda _event: setattr(self, "_settings_window", None))
+        dialog.grab_set()
+        dialog.focus_force()
 
     def _on_exit(self):
         """退出应用。"""
@@ -1104,6 +1347,14 @@ def main():
 
     log.info("Window Switcher starting (PID=%d)", os.getpid())
 
+    # 托盘界面依赖 tkinter；提前失败并给出清晰提示
+    try:
+        _load_tk()
+    except ImportError as exc:
+        log.error("tkinter is required but unavailable: %s", exc)
+        print("ERROR: tkinter is required. Install a Python build that includes tkinter.", file=sys.stderr)
+        sys.exit(1)
+
     # 确保 tkinter 根窗口在 Windows DPI 感知下正常
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)  # PROCESS_SYSTEM_DPI_AWARE
@@ -1112,14 +1363,17 @@ def main():
 
     # 互斥锁检测：防止重复运行
     ERROR_ALREADY_EXISTS = 183
-    mutex_name = "Global\\WindowSwitcher_SingleInstance_Mutex"
+    mutex_name = "Local\\WindowSwitcher_SingleInstance_Mutex"
+    ctypes.set_last_error(0)
     mutex = kernel32.CreateMutexW(None, False, mutex_name)
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+    if not mutex:
+        log.warning("Failed to create single-instance mutex (error=%d)", ctypes.get_last_error())
+    if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         # 已有实例在运行，弹窗提示并退出
-        import tkinter.messagebox as mb
+        tk, messagebox, _ = _load_tk()
         root = tk.Tk()
         root.withdraw()
-        mb.showinfo(
+        messagebox.showinfo(
             "窗口切换器",
             "窗口切换器已在运行中。\n\n"
             "请查看系统托盘（右下角）的切换器图标。"

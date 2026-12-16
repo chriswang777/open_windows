@@ -26,7 +26,7 @@ A lightweight Windows utility that randomly switches between open application wi
 ## Quick Start
 
 ### Method 1 — Pre-built EXE (easiest, no Python needed)
-Download **`WindowSwitcher-win64.exe`** from this repository and double-click to run. No Python installation required.
+`WindowSwitcher-win64.exe` in this repository is a historical build. Rebuild it with `build.bat` after any source change, or use Method 2/4 instead.
 
 ### Method 2 — Double-click BAT (requires Python)
 Double-click **`启动.bat`** — the switcher will start silently and appear in the system tray.
@@ -39,6 +39,13 @@ Double-click **`调试启动.bat`** — launches with a visible console to show 
 pythonw window_switcher.pyw
 ```
 
+## Tests
+
+```bash
+python test_window_switcher.py
+```
+Tests import the real source module and cover config normalization, time parsing, the switching path and auto-stop. tkinter is not required.
+
 ## Usage
 
 ### Tray Icon
@@ -50,11 +57,12 @@ pythonw window_switcher.pyw
 ### Right-click Menu
 | Menu Item | Description |
 |---|---|
-| ▶ Start Switching | Begin periodic window switching |
-| ⏹ Stop Switching | Pause switching |
-| 🔄 Switch Now | Perform one immediate switch |
-| ⚙ Settings... | Configure intervals, idle detection, auto-stop |
-| ❌ Exit | Quit the application |
+| Start / Stop Switching | Start or pause periodic switching (unavailable item is grayed out) |
+| Switch Now | Perform one immediate switch |
+| Settings... | Open a single settings window for intervals, burst, idle detection, auto-stop and input simulation |
+| Exit | Quit the application |
+
+The bottom of the menu shows the current status (running / stopped).
 
 ### Icon Colors
 - 🟢 **Green** — switching is active
@@ -72,6 +80,8 @@ Settings are stored in `switcher_config.json` in the same directory as the scrip
 | `burst_chance` | 0.15 | 0–1 | Probability of burst mode per cycle |
 | `idle_threshold` | 60 | 0–600 | Skip switch if user active within N seconds (0=off) |
 | `auto_stop_time` | "18:00" | "HH:MM" or "" | Daily auto-stop time (empty=off) |
+| `input_sim_enabled` | true | true/false | Simulate PageDown/Down after switching |
+| `input_sim_chance` | 0.5 | 0–1 | Probability of simulating input per switch |
 
 ### Example Configuration
 ```json
@@ -81,7 +91,9 @@ Settings are stored in `switcher_config.json` in the same directory as the scrip
   "burst_enabled": true,
   "burst_chance": 0.15,
   "idle_threshold": 60,
-  "auto_stop_time": "18:00"
+  "auto_stop_time": "18:00",
+  "input_sim_enabled": true,
+  "input_sim_chance": 0.5
 }
 ```
 
@@ -112,10 +124,10 @@ Settings are stored in `switcher_config.json` in the same directory as the scrip
 ## Security
 
 - **No network access** — runs entirely offline
-- **No file system access** beyond reading/writing the config file in its own directory
+- **Limited file access** — only `switcher_config.json` and the rotating `switcher_log.txt` next to the script; tray icons are temporary files in the system temp directory and cleaned up on exit
 - **No system modifications** — only uses standard Windows APIs
-- **No compiled binaries** — pure Python script, fully auditable source code
-- **No data collection** — nothing is logged, tracked, or transmitted
+- **Auditable source** — the application is pure Python; the bundled EXE is an optional build artifact that can be regenerated from source with `build.bat`
+- **No data collection** — nothing is uploaded or transmitted; logs stay local
 
 ## FAQ
 
@@ -123,7 +135,7 @@ Settings are stored in `switcher_config.json` in the same directory as the scrip
 A: The icon may be hidden in the system tray overflow area. Click the `^` arrow in the taskbar to find it, then drag it to the visible tray area.
 
 **Q: Does this trigger antivirus software?**
-A: No. The script uses only standard Windows APIs and contains no compiled executables, downloads, or system modifications.
+A: The source only calls standard Windows APIs, with no downloads or system modifications. If you use the EXE, prefer rebuilding it from source with `build.bat` so you can verify it.
 
 **Q: How do I change the switching frequency?**
 A: Right-click the tray icon → Settings, or edit `switcher_config.json` directly.
@@ -136,7 +148,7 @@ A: Yes. Windows 10 and 11 are both fully supported.
 
 ## Compliance Notice
 
-This tool is intended **solely** for legitimate personal office scenarios, such as:
+This tool switches windows periodically and can optionally simulate keypresses. Use it **only** on devices you are authorized to control, for legitimate scenarios such as:
 - Keeping your session active when briefly stepping away from your desk
 - Maintaining system availability during offline tasks
 
