@@ -61,10 +61,11 @@ Tests import the real source module and cover config normalization, time parsing
 |---|---|
 | Start / Stop Switching | Start or pause periodic switching (unavailable item is grayed out) |
 | Switch Now | Perform one immediate switch |
-| Settings... | Open a single settings window for intervals, burst, idle detection, auto-stop and input simulation |
+| Settings... | Open a single settings window for intervals, burst, idle detection, auto-stop, input simulation and interface language |
+| Language: English (switch to 中文) | Toggle between English and Chinese UI; menus, settings and tips update immediately |
 | Exit | Quit the application |
 
-The bottom of the menu shows the current status (running / stopped).
+The bottom of the menu shows the current status (running / stopped). The Settings window also has an "Interface language" option with the same effect. Language only affects displayed text, not switching behavior.
 
 ### Icon Colors
 - 🟢 **Green** — switching is active
@@ -84,6 +85,7 @@ Settings are stored in `switcher_config.json` in the same directory as the scrip
 | `auto_stop_time` | "18:00" | "HH:MM" or "" | Daily auto-stop time (empty=off) |
 | `input_sim_enabled` | true | true/false | Simulate PageDown/Down after switching |
 | `input_sim_chance` | 0.5 | 0–1 | Probability of simulating input per switch |
+| `language` | "zh" | "zh" / "en" | Interface language: Chinese / English |
 
 ### Example Configuration
 ```json
@@ -95,7 +97,8 @@ Settings are stored in `switcher_config.json` in the same directory as the scrip
   "idle_threshold": 60,
   "auto_stop_time": "18:00",
   "input_sim_enabled": true,
-  "input_sim_chance": 0.5
+  "input_sim_chance": 0.5,
+  "language": "zh"
 }
 ```
 

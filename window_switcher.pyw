@@ -101,7 +101,109 @@ DEFAULT_CONFIG = {
     "auto_stop_time": "18:00",
     "input_sim_enabled": True,
     "input_sim_chance": 0.5,
+    "language": "zh",           # 界面语言：zh=中文，en=English
 }
+
+SUPPORTED_LANGUAGES = ("zh", "en")
+UI_FONT = {"zh": "Microsoft YaHei UI", "en": "Segoe UI"}
+
+# 界面文案表。所有面向用户的文本都从这里取，便于中英文切换与测试。
+STRINGS = {
+    "zh": {
+        "app_name": "窗口切换器",
+        "tray_running": "窗口切换器 — 运行中",
+        "tray_stopped": "窗口切换器 — 已停止",
+        "menu_start": "开始切换",
+        "menu_stop": "停止切换",
+        "menu_switch_now": "立即切换一次",
+        "menu_settings": "设置...",
+        "menu_status_running": "状态：运行中",
+        "menu_status_stopped": "状态：已停止",
+        "menu_exit": "退出",
+        "menu_language": "语言：中文（切换到 English）",
+        "balloon_auto_stop": "已到 %(time)s，切换自动停止",
+        "balloon_started": "窗口切换已启动",
+        "balloon_stopped": "窗口切换已停止",
+        "settings_title": "窗口切换器 — 设置",
+        "group_rhythm": "切换节奏",
+        "group_smart": "智能行为",
+        "label_min": "最小间隔",
+        "label_max": "最大间隔",
+        "label_seconds": "秒",
+        "label_burst": "启用连切（偶尔快速切换 2–3 次）",
+        "label_burst_chance": "连切概率",
+        "label_idle": "空闲检测",
+        "label_idle_hint": "秒内有操作则跳过切换（0 = 关闭）",
+        "label_auto_stop": "自动停止",
+        "label_auto_stop_hint": "HH:MM，留空 = 不自动停止",
+        "label_sim": "切换后模拟按键（PageDown / Down）",
+        "label_sim_chance": "模拟概率",
+        "label_language": "界面语言",
+        "lang_zh": "中文",
+        "lang_en": "English",
+        "button_restore": "恢复默认",
+        "button_cancel": "取消",
+        "button_save": "保存",
+        "error_settings": "设置",
+        "error_bad_time": "自动停止时间格式不正确，请使用 HH:MM，例如 18:00",
+        "duplicate_title": "窗口切换器",
+        "duplicate_message": "窗口切换器已在运行中。\n\n请查看系统托盘（右下角）的切换器图标。",
+    },
+    "en": {
+        "app_name": "Window Switcher",
+        "tray_running": "Window Switcher — Running",
+        "tray_stopped": "Window Switcher — Stopped",
+        "menu_start": "Start Switching",
+        "menu_stop": "Stop Switching",
+        "menu_switch_now": "Switch Now",
+        "menu_settings": "Settings...",
+        "menu_status_running": "Status: Running",
+        "menu_status_stopped": "Status: Stopped",
+        "menu_exit": "Exit",
+        "menu_language": "Language: English (switch to 中文)",
+        "balloon_auto_stop": "Auto-stopped at %(time)s",
+        "balloon_started": "Window switching started",
+        "balloon_stopped": "Window switching stopped",
+        "settings_title": "Window Switcher — Settings",
+        "group_rhythm": "Switching Rhythm",
+        "group_smart": "Smart Behavior",
+        "label_min": "Min interval",
+        "label_max": "Max interval",
+        "label_seconds": "sec",
+        "label_burst": "Burst mode (occasionally switch 2–3 times quickly)",
+        "label_burst_chance": "Burst chance",
+        "label_idle": "Idle detection",
+        "label_idle_hint": "sec of activity skips switching (0 = off)",
+        "label_auto_stop": "Auto-stop",
+        "label_auto_stop_hint": "HH:MM, empty = no auto-stop",
+        "label_sim": "Simulate key presses after switching (PageDown / Down)",
+        "label_sim_chance": "Simulation chance",
+        "label_language": "Interface language",
+        "lang_zh": "中文 (Chinese)",
+        "lang_en": "English",
+        "button_restore": "Restore Defaults",
+        "button_cancel": "Cancel",
+        "button_save": "Save",
+        "error_settings": "Settings",
+        "error_bad_time": "Invalid auto-stop time. Use HH:MM, e.g. 18:00",
+        "duplicate_title": "Window Switcher",
+        "duplicate_message": "Window Switcher is already running.\n\nCheck the tray icon in the bottom-right corner.",
+    },
+}
+
+
+def tr(key, lang="zh", **kwargs):
+    """取界面文案；缺键时回退中文，再回退键名。kwargs 用于 %(name)s 格式化。"""
+    table = STRINGS.get(lang) or STRINGS["zh"]
+    text = table.get(key)
+    if text is None:
+        text = STRINGS["zh"].get(key, key)
+    if kwargs:
+        try:
+            return text % kwargs
+        except (KeyError, TypeError, ValueError):
+            return text
+    return text
 
 
 def parse_hhmm(value):
@@ -190,6 +292,11 @@ def normalize_config(data):
     result["input_sim_chance"] = _as_float(
         data.get("input_sim_chance"), DEFAULT_CONFIG["input_sim_chance"], 0.0, 1.0
     )
+
+    language = data.get("language")
+    if language not in SUPPORTED_LANGUAGES:
+        language = DEFAULT_CONFIG["language"]
+    result["language"] = language
     return result
 
 
@@ -739,6 +846,10 @@ class Config:
     def input_sim_chance(self):
         return self.data["input_sim_chance"]
 
+    @property
+    def language(self):
+        return self.data["language"]
+
 
 # =============================================================================
 # 切换引擎
@@ -923,15 +1034,20 @@ class TrayApp:
     CMD_SETTINGS = 1003
     CMD_SWITCH_NOW = 1004
     CMD_EXIT = 1005
+    CMD_LANGUAGE = 1006
 
     def __init__(self):
         self._tk, self._messagebox, self._ttk = _load_tk()
         self.config = Config()
         self.engine = SwitcherEngine(self.config)
+        self._lang = self.config.language
+
         def _on_auto_stop():
             self._update_tray()
-            stop_time = self.config.auto_stop_time
-            self._show_balloon("窗口切换器", "已到 %s，切换自动停止" % stop_time)
+            self._show_balloon(
+                self._t("app_name"),
+                self._t("balloon_auto_stop", time=self.config.auto_stop_time),
+            )
         self.engine.set_stop_callback(lambda: self._root.after(0, _on_auto_stop))
         self._running = True
 
@@ -951,6 +1067,30 @@ class TrayApp:
 
         # 强制创建窗口句柄
         self._root.update_idletasks()
+
+    def _t(self, key, **kwargs):
+        """按当前界面语言取文案。"""
+        return tr(key, self._lang, **kwargs)
+
+    def _set_language(self, lang):
+        """切换界面语言：持久化、刷新托盘，并重建已打开的设置窗口。"""
+        if lang not in SUPPORTED_LANGUAGES or lang == self._lang:
+            return
+        self._lang = lang
+        self.config.data["language"] = lang
+        self.config.save()
+        self._update_tray()
+        # 设置窗口开着时重建，让文案立即刷新
+        settings = getattr(self, "_settings_window", None)
+        if settings is not None:
+            try:
+                if settings.winfo_exists():
+                    settings.destroy()
+            except Exception:
+                pass
+            self._settings_window = None
+            self._root.after(120, self._on_settings)
+        log.info("Interface language switched to %s", lang)
 
     def run(self):
         """启动托盘应用（阻塞主线程）。"""
@@ -1028,7 +1168,7 @@ class TrayApp:
             # 如果 32x32 加载失败，尝试系统默认小图标尺寸
             hicon = user32.LoadImageW(None, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
 
-        tip_text = "窗口切换器 — " + ("运行中" if active else "已停止")
+        tip_text = self._t("tray_running" if active else "tray_stopped")
 
         self._nid = NOTIFYICONDATAW()
         self._nid.cbSize = sizeof(NOTIFYICONDATAW)
@@ -1058,7 +1198,7 @@ class TrayApp:
         if not hicon:
             hicon = user32.LoadImageW(None, icon_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
 
-        tip_text = "窗口切换器 — " + ("运行中" if self.engine.running else "已停止")
+        tip_text = self._t("tray_running" if self.engine.running else "tray_stopped")
 
         self._nid.hIcon = hicon or 0
         self._nid.szTip = tip_text
@@ -1085,21 +1225,22 @@ class TrayApp:
         menu = user32.CreatePopupMenu()
 
         if running:
-            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, "开始切换")
-            user32.AppendMenuW(menu, MF_STRING, self.CMD_STOP, "停止切换")
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, self._t("menu_start"))
+            user32.AppendMenuW(menu, MF_STRING, self.CMD_STOP, self._t("menu_stop"))
         else:
-            user32.AppendMenuW(menu, MF_STRING, self.CMD_START, "开始切换")
-            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, "停止切换")
-        user32.AppendMenuW(menu, MF_STRING, self.CMD_SWITCH_NOW, "立即切换一次")
+            user32.AppendMenuW(menu, MF_STRING, self.CMD_START, self._t("menu_start"))
+            user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, self._t("menu_stop"))
+        user32.AppendMenuW(menu, MF_STRING, self.CMD_SWITCH_NOW, self._t("menu_switch_now"))
 
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        user32.AppendMenuW(menu, MF_STRING, self.CMD_SETTINGS, "设置...")
+        user32.AppendMenuW(menu, MF_STRING, self.CMD_SETTINGS, self._t("menu_settings"))
+        user32.AppendMenuW(menu, MF_STRING, self.CMD_LANGUAGE, self._t("menu_language"))
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
 
-        status_text = "状态：运行中" if running else "状态：已停止"
+        status_text = self._t("menu_status_running" if running else "menu_status_stopped")
         user32.AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, status_text)
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
-        user32.AppendMenuW(menu, MF_STRING, self.CMD_EXIT, "退出")
+        user32.AppendMenuW(menu, MF_STRING, self.CMD_EXIT, self._t("menu_exit"))
 
         # 设置默认项
         user32.SetMenuDefaultItem(menu, self.CMD_STOP if running else self.CMD_START, False)
@@ -1140,6 +1281,9 @@ class TrayApp:
         elif cmd == self.CMD_SETTINGS:
             # 使用 after 延迟执行，避免阻塞菜单消息循环
             self._root.after(100, self._on_settings)
+        elif cmd == self.CMD_LANGUAGE:
+            # 在 zh / en 之间切换
+            self._set_language("en" if self._lang == "zh" else "zh")
         elif cmd == self.CMD_EXIT:
             self._root.after(100, self._on_exit)
 
@@ -1156,13 +1300,13 @@ class TrayApp:
         """开始切换。"""
         self.engine.start()
         self._update_tray()
-        self._show_balloon("窗口切换器", "窗口切换已启动")
+        self._show_balloon(self._t("app_name"), self._t("balloon_started"))
 
     def _on_stop(self):
         """停止切换。"""
         self.engine.stop()
         self._update_tray()
-        self._show_balloon("窗口切换器", "窗口切换已停止")
+        self._show_balloon(self._t("app_name"), self._t("balloon_stopped"))
 
     def _on_switch_now(self):
         """手动触发一次切换。"""
@@ -1184,7 +1328,7 @@ class TrayApp:
         tk, ttk = self._tk, self._ttk
         dialog = tk.Toplevel(self._root)
         self._settings_window = dialog
-        dialog.title("窗口切换器 — 设置")
+        dialog.title(self._t("settings_title"))
         dialog.resizable(False, False)
         dialog.attributes("-topmost", True)
         try:
@@ -1199,11 +1343,13 @@ class TrayApp:
             width, height, (screen_w - width) // 2, (screen_h - height) // 2
         ))
 
+        font_name = UI_FONT.get(self._lang, UI_FONT["zh"])
         style = ttk.Style(dialog)
-        style.configure("TLabel", font=("Microsoft YaHei UI", 10))
-        style.configure("TButton", font=("Microsoft YaHei UI", 10), padding=5)
-        style.configure("TCheckbutton", font=("Microsoft YaHei UI", 10))
-        style.configure("TLabelframe.Label", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("TLabel", font=(font_name, 10))
+        style.configure("TButton", font=(font_name, 10), padding=5)
+        style.configure("TCheckbutton", font=(font_name, 10))
+        style.configure("TRadiobutton", font=(font_name, 10))
+        style.configure("TLabelframe.Label", font=(font_name, 10, "bold"))
 
         cfg = self.config
         v_min = tk.IntVar(value=cfg.min_interval)
@@ -1214,6 +1360,7 @@ class TrayApp:
         v_stop = tk.StringVar(value=cfg.auto_stop_time)
         v_sim = tk.BooleanVar(value=cfg.input_sim_enabled)
         v_sim_pct = tk.IntVar(value=round(cfg.input_sim_chance * 100))
+        v_lang = tk.StringVar(value=self._lang)
         burst_label = tk.StringVar(value="%d%%" % v_burst_pct.get())
         sim_label = tk.StringVar(value="%d%%" % v_sim_pct.get())
 
@@ -1231,43 +1378,60 @@ class TrayApp:
                 row=row, column=2, sticky="w", pady=4
             )
 
-        frame_rhythm = ttk.LabelFrame(host, text="切换节奏", padding=10)
+        frame_rhythm = ttk.LabelFrame(host, text=self._t("group_rhythm"), padding=10)
         frame_rhythm.pack(fill="x", pady=(0, 10))
-        ttk.Label(frame_rhythm, text="最小间隔").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(frame_rhythm, text=self._t("label_min")).grid(
+            row=0, column=0, sticky="w", pady=4)
         ttk.Spinbox(frame_rhythm, from_=10, to=3600, textvariable=v_min, width=8).grid(
             row=0, column=1, sticky="w", pady=4
         )
-        ttk.Label(frame_rhythm, text="秒").grid(row=0, column=2, sticky="w", pady=4)
-        ttk.Label(frame_rhythm, text="最大间隔").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(frame_rhythm, text=self._t("label_seconds")).grid(
+            row=0, column=2, sticky="w", pady=4)
+        ttk.Label(frame_rhythm, text=self._t("label_max")).grid(
+            row=1, column=0, sticky="w", pady=4)
         ttk.Spinbox(frame_rhythm, from_=10, to=3600, textvariable=v_max, width=8).grid(
             row=1, column=1, sticky="w", pady=4
         )
-        ttk.Label(frame_rhythm, text="秒").grid(row=1, column=2, sticky="w", pady=4)
+        ttk.Label(frame_rhythm, text=self._t("label_seconds")).grid(
+            row=1, column=2, sticky="w", pady=4)
         ttk.Checkbutton(
-            frame_rhythm, text="启用连切（偶尔快速切换 2–3 次）", variable=v_burst
+            frame_rhythm, text=self._t("label_burst"), variable=v_burst
         ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 2))
-        add_scale(frame_rhythm, 3, "连切概率", v_burst_pct, burst_label)
+        add_scale(frame_rhythm, 3, self._t("label_burst_chance"), v_burst_pct, burst_label)
 
-        frame_smart = ttk.LabelFrame(host, text="智能行为", padding=10)
+        frame_smart = ttk.LabelFrame(host, text=self._t("group_smart"), padding=10)
         frame_smart.pack(fill="x", pady=(0, 10))
-        ttk.Label(frame_smart, text="空闲检测").grid(row=0, column=0, sticky="w", pady=4)
+        ttk.Label(frame_smart, text=self._t("label_idle")).grid(
+            row=0, column=0, sticky="w", pady=4)
         ttk.Spinbox(frame_smart, from_=0, to=600, textvariable=v_idle, width=8).grid(
             row=0, column=1, sticky="w", pady=4
         )
-        ttk.Label(frame_smart, text="秒内有操作则跳过（0 = 关闭）").grid(
+        ttk.Label(frame_smart, text=self._t("label_idle_hint")).grid(
             row=0, column=2, sticky="w", pady=4
         )
-        ttk.Label(frame_smart, text="自动停止").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Label(frame_smart, text=self._t("label_auto_stop")).grid(
+            row=1, column=0, sticky="w", pady=4)
         ttk.Entry(frame_smart, textvariable=v_stop, width=10).grid(
             row=1, column=1, sticky="w", pady=4
         )
-        ttk.Label(frame_smart, text="HH:MM，留空 = 不自动停止").grid(
+        ttk.Label(frame_smart, text=self._t("label_auto_stop_hint")).grid(
             row=1, column=2, sticky="w", pady=4
         )
         ttk.Checkbutton(
-            frame_smart, text="切换后模拟按键（PageDown / Down）", variable=v_sim
+            frame_smart, text=self._t("label_sim"), variable=v_sim
         ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 2))
-        add_scale(frame_smart, 3, "模拟概率", v_sim_pct, sim_label)
+        add_scale(frame_smart, 3, self._t("label_sim_chance"), v_sim_pct, sim_label)
+
+        ttk.Label(frame_smart, text=self._t("label_language")).grid(
+            row=4, column=0, sticky="w", pady=(8, 2))
+        lang_row = ttk.Frame(frame_smart)
+        lang_row.grid(row=4, column=1, columnspan=2, sticky="w", pady=(8, 2))
+        ttk.Radiobutton(
+            lang_row, text=self._t("lang_zh"), variable=v_lang, value="zh"
+        ).pack(side="left", padx=(0, 12))
+        ttk.Radiobutton(
+            lang_row, text=self._t("lang_en"), variable=v_lang, value="en"
+        ).pack(side="left")
 
         def restore_defaults():
             defaults = DEFAULT_CONFIG
@@ -1279,6 +1443,7 @@ class TrayApp:
             v_stop.set(defaults["auto_stop_time"])
             v_sim.set(defaults["input_sim_enabled"])
             v_sim_pct.set(round(defaults["input_sim_chance"] * 100))
+            v_lang.set(defaults["language"])
             burst_label.set("%d%%" % v_burst_pct.get())
             sim_label.set("%d%%" % v_sim_pct.get())
 
@@ -1286,10 +1451,13 @@ class TrayApp:
             stop_text = v_stop.get().strip()
             if stop_text and parse_hhmm(stop_text) is None:
                 self._messagebox.showerror(
-                    "设置", "自动停止时间格式不正确，请使用 HH:MM，例如 18:00",
+                    self._t("error_settings"), self._t("error_bad_time"),
                     parent=dialog,
                 )
                 return
+            new_lang = v_lang.get()
+            if new_lang not in SUPPORTED_LANGUAGES:
+                new_lang = self._lang
             self.config.data = normalize_config({
                 "min_interval": v_min.get(),
                 "max_interval": v_max.get(),
@@ -1299,15 +1467,19 @@ class TrayApp:
                 "auto_stop_time": stop_text,
                 "input_sim_enabled": v_sim.get(),
                 "input_sim_chance": v_sim_pct.get() / 100.0,
+                "language": new_lang,
             })
             self.config.save()
             dialog.destroy()
+            # 语言变化后即时刷新（此时设置窗口已销毁，不会重建）
+            if new_lang != self._lang:
+                self._set_language(new_lang)
 
         buttons = ttk.Frame(host)
         buttons.pack(fill="x", pady=(4, 0))
-        ttk.Button(buttons, text="恢复默认", command=restore_defaults).pack(side="left")
-        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(side="right", padx=(8, 0))
-        ttk.Button(buttons, text="保存", command=on_save).pack(side="right")
+        ttk.Button(buttons, text=self._t("button_restore"), command=restore_defaults).pack(side="left")
+        ttk.Button(buttons, text=self._t("button_cancel"), command=dialog.destroy).pack(side="right", padx=(8, 0))
+        ttk.Button(buttons, text=self._t("button_save"), command=on_save).pack(side="right")
 
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.bind("<Destroy>", lambda _event: setattr(self, "_settings_window", None))
@@ -1371,12 +1543,12 @@ def main():
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
         # 已有实例在运行，弹窗提示并退出
         tk, messagebox, _ = _load_tk()
+        lang = Config().language
         root = tk.Tk()
         root.withdraw()
         messagebox.showinfo(
-            "窗口切换器",
-            "窗口切换器已在运行中。\n\n"
-            "请查看系统托盘（右下角）的切换器图标。"
+            tr("duplicate_title", lang),
+            tr("duplicate_message", lang),
         )
         root.destroy()
         sys.exit(0)

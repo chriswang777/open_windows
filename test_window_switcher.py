@@ -91,6 +91,62 @@ class TestNormalizeConfig(unittest.TestCase):
             ws.DEFAULT_CONFIG["auto_stop_time"],
         )
 
+    def test_language_validation(self):
+        self.assertEqual(ws.normalize_config({"language": "en"})["language"], "en")
+        self.assertEqual(ws.normalize_config({"language": "zh"})["language"], "zh")
+        for bad in ("fr", "", None, 123, "EN"):
+            with self.subTest(bad=bad):
+                self.assertEqual(
+                    ws.normalize_config({"language": bad})["language"],
+                    ws.DEFAULT_CONFIG["language"],
+                )
+
+
+class TestLocalization(unittest.TestCase):
+    def test_both_languages_have_same_keys(self):
+        zh, en = ws.STRINGS["zh"], ws.STRINGS["en"]
+        self.assertEqual(set(zh), set(en))
+        self.assertTrue(zh)
+        # 每种语言的文案都不应为空或仍是键名
+        for lang, table in ws.STRINGS.items():
+            for key, value in table.items():
+                with self.subTest(lang=lang, key=key):
+                    self.assertTrue(value.strip())
+                    self.assertNotEqual(value, key)
+
+    def test_tr_returns_translated_text(self):
+        self.assertEqual(ws.tr("menu_start", "zh"), "开始切换")
+        self.assertEqual(ws.tr("menu_start", "en"), "Start Switching")
+        self.assertEqual(ws.tr("app_name", "en"), "Window Switcher")
+
+    def test_tr_formats_kwargs(self):
+        self.assertEqual(
+            ws.tr("balloon_auto_stop", "zh", time="18:00"), "已到 18:00，切换自动停止"
+        )
+        self.assertEqual(
+            ws.tr("balloon_auto_stop", "en", time="18:00"), "Auto-stopped at 18:00"
+        )
+
+    def test_tr_falls_back_to_chinese(self):
+        self.assertEqual(ws.tr("menu_start", "fr"), "开始切换")  # 未知语言回退中文
+        self.assertEqual(ws.tr("missing_key", "en"), "missing_key")  # 缺键回退键名
+
+    def test_tray_label_follows_language(self):
+        """托盘提示文案必须随语言切换，不能硬编码中文。"""
+        self.assertEqual(ws.tr("tray_running", "zh"), "窗口切换器 — 运行中")
+        self.assertEqual(ws.tr("tray_stopped", "en"), "Window Switcher — Stopped")
+
+    def test_menu_labels_follow_language(self):
+        for key, zh_text, en_text in (
+            ("menu_stop", "停止切换", "Stop Switching"),
+            ("menu_settings", "设置...", "Settings..."),
+            ("menu_exit", "退出", "Exit"),
+            ("menu_language", "语言：中文（切换到 English）", "Language: English (switch to 中文)"),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(ws.tr(key, "zh"), zh_text)
+                self.assertEqual(ws.tr(key, "en"), en_text)
+
 
 class TestConfigPersistence(unittest.TestCase):
     def setUp(self):
@@ -107,6 +163,7 @@ class TestConfigPersistence(unittest.TestCase):
             "max_interval": 90,
             "auto_stop_time": "17:30",
             "input_sim_enabled": False,
+            "language": "en",
         })
         cfg.save()
 
@@ -115,6 +172,7 @@ class TestConfigPersistence(unittest.TestCase):
         self.assertEqual(loaded.max_interval, 90)
         self.assertEqual(loaded.auto_stop_time, "17:30")
         self.assertFalse(loaded.input_sim_enabled)
+        self.assertEqual(loaded.language, "en")
 
     def test_missing_file_uses_defaults(self):
         cfg = ws.Config(self.path)
@@ -231,6 +289,55 @@ class TestSwitchOnce(unittest.TestCase):
         with patch.object(self.engine, "_switch_once") as switch_mock:
             self.engine.switch_now()
             switch_mock.assert_called_once()
+
+
+class TestLanguageSwitch(unittest.TestCase):
+    """验证 _set_language 会更新状态、持久化配置并刷新托盘。"""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="switcher_test_")
+        self.path = Path(self.tmpdir) / "config.json"
+        self.cfg = ws.Config(self.path)
+        self.cfg.data = ws.normalize_config({"language": "zh"})
+
+    def tearDown(self):
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_app(self):
+        # 绕过 TrayApp.__init__（需要真实 tkinter 窗口），只注入所需属性
+        app = object.__new__(ws.TrayApp)
+        app.config = self.cfg
+        app._lang = "zh"
+        app._update_tray = lambda: None
+        app._settings_window = None
+        app._root = None  # 无设置窗口时不会用到
+        return app
+
+    def test_switch_to_en_updates_state_and_config(self):
+        app = self._make_app()
+        app._set_language("en")
+        self.assertEqual(app._lang, "en")
+        self.assertEqual(self.cfg.data["language"], "en")
+        self.assertEqual(ws.Config(self.path).language, "en")
+
+    def test_switch_back_to_zh(self):
+        app = self._make_app()
+        app._set_language("en")
+        app._set_language("zh")
+        self.assertEqual(app._lang, "zh")
+        self.assertEqual(ws.Config(self.path).language, "zh")
+
+    def test_invalid_language_is_ignored(self):
+        app = self._make_app()
+        app._set_language("fr")
+        self.assertEqual(app._lang, "zh")
+        self.assertEqual(self.cfg.data["language"], "zh")
+
+    def test_same_language_is_noop(self):
+        app = self._make_app()
+        with patch.object(self.cfg, "save") as save:
+            app._set_language("zh")
+            save.assert_not_called()
 
 
 class TestAutoStop(unittest.TestCase):

@@ -63,10 +63,11 @@ python test_window_switcher.py
 |---|---|
 | 开始切换 / 停止切换 | 启动或暂停定时随机切换（不可用的那项会置灰） |
 | 立即切换一次 | 手动触发一次切换 |
-| 设置... | 打开统一设置窗口：间隔、连切、空闲检测、自动停止、按键模拟 |
+| 设置... | 打开统一设置窗口：间隔、连切、空闲检测、自动停止、按键模拟、界面语言 |
+| 语言：中文（切换到 English） | 一键在中英文界面之间切换，菜单/设置窗口/提示即时生效 |
 | 退出 | 退出程序 |
 
-菜单底部会显示当前状态（运行中 / 已停止）。
+菜单底部会显示当前状态（运行中 / 已停止）。设置窗口里也有「界面语言」单选项，效果与右键菜单一致。界面语言仅影响显示文字，不改变切换行为。
 
 ### 图标含义
 - 🟢 **绿色** — 切换运行中
@@ -86,6 +87,7 @@ python test_window_switcher.py
 | `auto_stop_time` | "18:00" | "HH:MM" 或 "" | 每日自动停止时间（空=关闭） |
 | `input_sim_enabled` | true | true/false | 切换后是否模拟翻页/滚动 |
 | `input_sim_chance` | 0.5 | 0–1 | 每次切换后模拟按键的概率 |
+| `language` | "zh" | "zh" / "en" | 界面语言：中文 / English |
 
 ### 配置示例
 ```json
@@ -97,7 +99,8 @@ python test_window_switcher.py
   "idle_threshold": 60,
   "auto_stop_time": "18:00",
   "input_sim_enabled": true,
-  "input_sim_chance": 0.5
+  "input_sim_chance": 0.5,
+  "language": "zh"
 }
 ```
 
